@@ -1827,9 +1827,9 @@ export class CanvasRenderer {
    * Render elements to a temporary canvas and return pixel data
    * Shared helper for getRasterData and getRasterDataRaw
    */
-  _renderToPixels(elements) {
-    const width = this.labelWidth;
-    const height = this.labelHeight;
+  _renderToPixels(elements, scale = 1) {
+    const width = Math.round(this.labelWidth * scale);
+    const height = Math.round(this.labelHeight * scale);
     const tempCanvas = document.createElement('canvas');
     tempCanvas.width = width;
     tempCanvas.height = height;
@@ -1838,43 +1838,37 @@ export class CanvasRenderer {
     // Fill with white background
     tempCtx.fillStyle = 'white';
     tempCtx.fillRect(0, 0, width, height);
+    tempCtx.scale(scale, scale);
 
     // For round labels, set up circular clipping
     if (this.isRound) {
       tempCtx.save();
       tempCtx.beginPath();
-      const centerX = width / 2;
-      const centerY = height / 2;
-      const radius = Math.min(width, height) / 2;
+      const centerX = this.labelWidth / 2;
+      const centerY = this.labelHeight / 2;
+      const radius = Math.min(this.labelWidth, this.labelHeight) / 2;
       tempCtx.arc(centerX, centerY, radius, 0, Math.PI * 2);
       tempCtx.clip();
     }
 
     // Render elements to temp canvas (with zone offsets if multi-label mode)
     const originalCtx = this.ctx;
+    const originalPreview = this.ditherPreview;
     this.ctx = tempCtx;
-    if (this.multiLabel.enabled) {
-      for (const element of elements) {
-        const zone = this.multiLabel.zones[element.zone ?? 0];
-        if (zone) {
-          const offsetElement = {
-            ...element,
-            x: element.x + zone.x,
-            y: element.y + zone.y,
-          };
-          this.renderElement(offsetElement);
+    this.ditherPreview = false;
+    try {
+      if (this.multiLabel.enabled) {
+        for (const element of elements) {
+          const zone = this.multiLabel.zones[element.zone ?? 0];
+          if (zone) this.renderElement({ ...element, x: element.x + zone.x, y: element.y + zone.y });
         }
+      } else {
+        for (const element of elements) this.renderElement(element);
       }
-    } else {
-      for (const element of elements) {
-        this.renderElement(element);
-      }
-    }
-    this.ctx = originalCtx;
-
-    // Restore context if we applied circular clipping
-    if (this.isRound) {
-      tempCtx.restore();
+    } finally {
+      this.ctx = originalCtx;
+      this.ditherPreview = originalPreview;
+      if (this.isRound) tempCtx.restore();
     }
 
     // Get image data
@@ -2140,9 +2134,10 @@ export class CanvasRenderer {
           }
         }
 
-        const outputPos = y * outputWidthBytes + offset + byteX;
-        if (outputPos >= 0 && outputPos < output.length) {
-          output[outputPos] = byte;
+        const outputX = offset + byteX;
+        // Clip within this row, never into the preceding or following row.
+        if (outputX >= 0 && outputX < outputWidthBytes) {
+          output[y * outputWidthBytes + outputX] = byte;
         }
       }
     }
@@ -2204,9 +2199,10 @@ export class CanvasRenderer {
           }
         }
 
-        const outputPos = y * outputWidthBytes + offset + byteX;
-        if (outputPos >= 0 && outputPos < output.length) {
-          output[outputPos] = byte;
+        const outputX = offset + byteX;
+        // Clip within this row, never into the preceding or following row.
+        if (outputX >= 0 && outputX < outputWidthBytes) {
+          output[y * outputWidthBytes + outputX] = byte;
         }
       }
     }
@@ -2257,50 +2253,20 @@ export class CanvasRenderer {
    * @param {'left' | 'center' | 'right'} alignment - How to align label within printer width (default: 'center')
    */
   getRasterData(elements, printerWidthBytes = DEFAULT_PRINTER_WIDTH_BYTES, printerDpi = 203, ditherMode = 'auto', alignment = 'center') {
-    let { pixels, width, height } = this._renderToPixels(elements);
-
-    // Scale up for higher DPI printers (e.g., M02 Pro at 300 DPI)
-    if (printerDpi > 203) {
-      const scale = printerDpi / 203;
-      const scaledWidth = Math.round(width * scale);
-      const scaledHeight = Math.round(height * scale);
-
-      // Create scaled canvas
-      const scaledCanvas = document.createElement('canvas');
-      scaledCanvas.width = scaledWidth;
-      scaledCanvas.height = scaledHeight;
-      const scaledCtx = scaledCanvas.getContext('2d');
-
-      // Create source canvas from pixels
-      const srcCanvas = document.createElement('canvas');
-      srcCanvas.width = width;
-      srcCanvas.height = height;
-      const srcCtx = srcCanvas.getContext('2d');
-      const srcImageData = srcCtx.createImageData(width, height);
-      srcImageData.data.set(pixels);
-      srcCtx.putImageData(srcImageData, 0, 0);
-
-      // Scale up with smooth interpolation
-      scaledCtx.imageSmoothingEnabled = true;
-      scaledCtx.imageSmoothingQuality = 'high';
-      scaledCtx.drawImage(srcCanvas, 0, 0, scaledWidth, scaledHeight);
-
-      // Get scaled pixels
-      const scaledImageData = scaledCtx.getImageData(0, 0, scaledWidth, scaledHeight);
-      pixels = scaledImageData.data;
-      width = scaledWidth;
-      height = scaledHeight;
-
-      // For high-DPI printers, use the specified printer width but left-align
-      // (no centering) to avoid white gaps at the start edge
-      const data = this._pixelsToRaster(pixels, width, height, printerWidthBytes, 'left', ditherMode);
-
-      return {
-        data,
-        widthBytes: printerWidthBytes,
-        heightLines: height,
-      };
+    const dpiScale = Math.max(1, printerDpi / 203);
+    const requestedWidth = Math.round(this.labelWidth * dpiScale);
+    const headWidth = printerWidthBytes * 8;
+    // Paper can be slightly wider than its printable area (e.g. 110mm paper
+    // with a 104mm head). Fit that margin, but reject a wrong narrow profile.
+    if (requestedWidth > headWidth * 1.08) {
+      const printableMm = headWidth * 25.4 / printerDpi;
+      throw new Error(`Макет шире области печати (${printableMm.toFixed(1)} мм). Выберите профиль более широкой бумаги в Print Settings.`);
     }
+    const renderScale = dpiScale * Math.min(1, headWidth / requestedWidth);
+    // Draw text and SVG directly at printer resolution instead of enlarging
+    // a 203-DPI bitmap, which softens small text and thin outlines.
+    const { pixels, width, height } = this._renderToPixels(elements, renderScale);
+    if (printerDpi > 203) alignment = 'left';
 
     const data = this._pixelsToRaster(pixels, width, height, printerWidthBytes, alignment, ditherMode);
 

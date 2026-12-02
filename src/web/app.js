@@ -4,10 +4,13 @@
  * v116
  */
 
-import { CanvasRenderer } from './canvas.js?v=115';
-import { BLETransport } from './ble.js?v=103';
+import { CanvasRenderer } from './canvas.js?v=116';
+import { mountSvgLibrary, SVG_LIBRARY, librarySvg } from './svg-library.js?v=7';
+import { presetTextLayout } from './label-presets.js?v=5';
+import { loadRecentLabelSizes, rememberLabelSize, recentSizeValue, groupLabelSizeOptions } from './recent-label-sizes.js?v=1';
+import { BLETransport } from './ble.js?v=106';
 import { USBTransport } from './usb.js?v=101';
-import { print, printDensityTest, isDSeriesPrinter, isP12Printer, isA30Printer, isTapePrinter, isPM241Printer, isTSPLPrinter, isRotatedPrinter, getPrinterWidthBytes, getPrinterDpi, getPrinterAlignment, getPrinterDescription, isDeviceRecognized, getMatchedPattern, loadPrinterDefinitions, getAllPrinterDefinitions, getPrinterDefinition, getCustomPrinterDefinitions, saveCustomPrinterDefinition, deleteCustomPrinterDefinition, isBuiltinPrinter, resetBuiltinPrinter, getAvailableProtocols, getAvailableLabelPresets, getDetectedDefinition } from './printer.js?v=128';
+import { print, printDensityTest, isDSeriesPrinter, isP12Printer, isA30Printer, isTapePrinter, isPM241Printer, isTSPLPrinter, isRotatedPrinter, getPrinterWidthBytes, getPrinterDpi, getPrinterAlignment, getPrinterDescription, isDeviceRecognized, getMatchedPattern, loadPrinterDefinitions, getAllPrinterDefinitions, getPrinterDefinition, getCustomPrinterDefinitions, saveCustomPrinterDefinition, deleteCustomPrinterDefinition, isBuiltinPrinter, resetBuiltinPrinter, getAvailableProtocols, getAvailableLabelPresets, getDetectedDefinition } from './printer.js?v=131';
 import {
   createTextElement,
   createImageElement,
@@ -17,6 +20,7 @@ import {
   updateElement,
   deleteElement,
   duplicateElement,
+  cloneElementsForPaste,
   bringToFront,
   sendToBack,
   getElementAtPoint,
@@ -36,7 +40,7 @@ import {
   collapseToSingleZone,
   hasElementsInHigherZones,
   removeElementsInHigherZones,
-} from './elements.js?v=100';
+} from './elements.js?v=101';
 import {
   HandleType,
   getHandleAtPoint,
@@ -84,7 +88,7 @@ import {
   D_SERIES_ROUND_LABELS,
   TAPE_LABEL_SIZES,
   PM241_LABEL_SIZES,
-} from './constants.js?v=105';
+} from './constants.js?v=108';
 import {
   bindCheckbox,
   bindToggleButton,
@@ -129,7 +133,7 @@ import {
   validateCSVFile,
   validateJSONFile,
   validatePosition,
-} from './utils/validation.js?v=101';
+} from './utils/validation.js?v=102';
 
 // DOM helpers
 const $ = (sel) => document.querySelector(sel);
@@ -137,6 +141,7 @@ const $$ = (sel) => document.querySelectorAll(sel);
 
 // Default to M-series sizes (imported from constants.js)
 let LABEL_SIZES = { ...M_SERIES_LABEL_SIZES, ...M_SERIES_ROUND_LABELS };
+let recentLabelSizes = loadRecentLabelSizes();
 
 // App state
 const state = {
@@ -183,6 +188,7 @@ const state = {
   alignmentGuides: [],    // Array of { type: 'h'|'v', pos: number, label?: string }
   // Clipboard for copy/paste
   clipboard: [],          // Array of copied elements
+  clipboardPasteCount: 0,
   // Local fonts from system
   localFonts: [],         // Array of { family, fullName, style }
   localFontsEnabled: false, // Whether local fonts have been loaded
@@ -389,15 +395,34 @@ function getDitherMode(elements) {
       return el.dither;
     }
   }
-  return 'auto';
+  // Avoid dot patterns on monochrome text and catalog artwork edges.
+  return elements.some(el => el.type === 'image' && !el.svgLibraryId) ? 'auto' : 'threshold';
 }
 
 /**
  * Save current state to history (call before modifications)
  */
+const historyTemplateData = new WeakMap();
+
+function captureHistorySnapshot() {
+  const snapshot = JSON.parse(JSON.stringify(state.elements));
+  historyTemplateData.set(snapshot, {
+    templateData: JSON.parse(JSON.stringify(state.templateData)),
+    selectedRecords: [...state.selectedRecords],
+  });
+  return snapshot;
+}
+
+function restoreHistoryTemplateData(snapshot) {
+  const saved = historyTemplateData.get(snapshot);
+  if (!saved) return;
+  state.templateData = JSON.parse(JSON.stringify(saved.templateData));
+  state.selectedRecords = [...saved.selectedRecords];
+}
+
 function saveHistory() {
   // Deep clone current elements
-  const snapshot = JSON.parse(JSON.stringify(state.elements));
+  const snapshot = captureHistorySnapshot();
 
   // If we're not at the end of history, truncate future states
   if (state.historyIndex < state.history.length - 1) {
@@ -470,12 +495,13 @@ function undo() {
 
   // Save current state if we're at the end (so we can redo back to it)
   if (state.historyIndex === state.history.length - 1) {
-    const current = JSON.parse(JSON.stringify(state.elements));
+    const current = captureHistorySnapshot();
     state.history.push(current);
   }
 
   // Restore previous state
   state.elements = JSON.parse(JSON.stringify(state.history[state.historyIndex]));
+  restoreHistoryTemplateData(state.history[state.historyIndex]);
   state.historyIndex--;
 
   // Clear selection if selected elements no longer exist
@@ -502,6 +528,7 @@ function redo() {
   const nextState = state.history[state.historyIndex + 1];
   if (!nextState) return; // Safety check
   state.elements = JSON.parse(JSON.stringify(nextState));
+  restoreHistoryTemplateData(nextState);
 
   // Clear selection if selected elements no longer exist
   state.selectedIds = state.selectedIds.filter(id =>
@@ -762,6 +789,38 @@ function updatePrinterInfoFromQuery(field, value, allInfo) {
  * @param {string} deviceName - BLE device name (optional)
  * @param {string} model - Printer model override (optional)
  */
+function recentSizeForValue(value) {
+  return recentLabelSizes.find(size => recentSizeValue(size) === value);
+}
+
+function isCustomSizeValue(value) {
+  return value === 'custom' || recentSizeForValue(value)?.custom === true;
+}
+
+function syncCustomSizeInputs(size, visible) {
+  for (const prefix of ['', 'mobile-']) {
+    $(`#${prefix}custom-size`)?.classList.toggle('hidden', !visible);
+    const width = $(`#${prefix}custom-width`), height = $(`#${prefix}custom-height`);
+    if (width) width.value = size.width;
+    if (height) { height.value = size.height; height.disabled = !!size.round; height.classList.toggle('hidden', !!size.round); }
+    const round = $(`#${prefix}custom-round`), continuous = $(`#${prefix}custom-continuous`);
+    if (round) round.checked = !!size.round;
+    if (continuous) continuous.checked = !!size.continuous;
+  }
+  $('#custom-size-x')?.classList.toggle('hidden', !!size.round);
+}
+
+function refreshRecentSizeOptions() {
+  groupLabelSizeOptions($('#label-size'), recentLabelSizes);
+  groupLabelSizeOptions($('#mobile-label-size'), recentLabelSizes);
+  if ($('#mobile-label-size')) $('#mobile-label-size').value = $('#label-size').value;
+}
+
+function rememberCurrentLabelSize(custom) {
+  recentLabelSizes = rememberLabelSize(state.labelSize, custom);
+  refreshRecentSizeOptions();
+}
+
 function updateLabelSizeDropdown(deviceName = '', model = 'auto') {
   const select = $('#label-size');
   const currentValue = select.value;
@@ -859,6 +918,7 @@ function updateLabelSizeDropdown(deviceName = '', model = 'auto') {
   multiLabelOption.value = 'multi-label';
   multiLabelOption.textContent = 'Multi-Label Roll...';
   select.appendChild(multiLabelOption);
+  groupLabelSizeOptions(select, recentLabelSizes);
 
   // Try to restore current size or pick a sensible default
   const currentKey = currentSize.round
@@ -867,6 +927,9 @@ function updateLabelSizeDropdown(deviceName = '', model = 'auto') {
   if (currentValue === 'multi-label') {
     // Keep multi-label mode if already in it
     select.value = 'multi-label';
+  } else if (recentSizeForValue(currentValue)) {
+    select.value = currentValue;
+    syncCustomSizeInputs(currentSize, isCustomSizeValue(currentValue));
   } else if (LABEL_SIZES[currentKey]) {
     select.value = currentKey;
     $('#custom-size').classList.add('hidden');
@@ -979,6 +1042,7 @@ function updateMobileLabelSizeDropdown(deviceName = '', model = 'auto') {
   multiLabelOption.value = 'multi-label';
   multiLabelOption.textContent = 'Multi-Label...';
   mobileSelect.appendChild(multiLabelOption);
+  groupLabelSizeOptions(mobileSelect, recentLabelSizes);
 
   // Sync with desktop selection
   mobileSelect.value = desktopSelect.value;
@@ -1941,6 +2005,7 @@ async function handleBatchPrint() {
       // Render to raster (use raw format for rotated printers like D-series and P12)
       const deviceName = state.transport.getDeviceName?.() || '';
       const printerWidth = getPrinterWidthBytes(deviceName, printerModel);
+      const printerDpi = getPrinterDpi(deviceName, printerModel);
       const printerAlignment = getPrinterAlignment(deviceName, printerModel);
       // Force threshold mode for TSPL printers (shipping labels need crisp barcodes)
       let ditherMode = getDitherMode(mergedElements);
@@ -1949,7 +2014,7 @@ async function handleBatchPrint() {
       }
       const rasterData = isRotatedPrinter(deviceName, printerModel)
         ? state.renderer.getRasterDataRaw(mergedElements, ditherMode)
-        : state.renderer.getRasterData(mergedElements, printerWidth, 203, ditherMode, printerAlignment);
+        : state.renderer.getRasterData(mergedElements, printerWidth, printerDpi, ditherMode, printerAlignment);
 
       // Print
       await print(state.transport, rasterData, {
@@ -2028,6 +2093,7 @@ async function handlePrintSinglePreview() {
     // Render to raster (use raw format for rotated printers like D-series and P12)
     const deviceName = state.transport.getDeviceName?.() || '';
     const printerWidth = getPrinterWidthBytes(deviceName, printerModel);
+    const printerDpi = getPrinterDpi(deviceName, printerModel);
     const printerAlignment = getPrinterAlignment(deviceName, printerModel);
     // Force threshold mode for TSPL printers (shipping labels need crisp barcodes)
     let ditherMode = getDitherMode(mergedElements);
@@ -2036,7 +2102,7 @@ async function handlePrintSinglePreview() {
     }
     const rasterData = isRotatedPrinter(deviceName, printerModel)
       ? state.renderer.getRasterDataRaw(mergedElements, ditherMode)
-      : state.renderer.getRasterData(mergedElements, printerWidth, 203, ditherMode, printerAlignment);
+      : state.renderer.getRasterData(mergedElements, printerWidth, printerDpi, ditherMode, printerAlignment);
 
     // Print
     await print(state.transport, rasterData, {
@@ -2423,15 +2489,24 @@ function updatePropertiesPanel() {
 /**
  * Handle label size change
  */
-function handleLabelSizeChange() {
+function handleLabelSizeChange(recordSelection = true) {
   const select = $('#label-size');
   const value = select.value;
+  const recent = recentSizeForValue(value);
+  if (value !== 'multi-label' && state.multiLabel.enabled) {
+    exitMultiLabelMode();
+    select.value = value;
+  }
 
   if (value === 'multi-label') {
     // Show multi-label configuration modal
     $('#custom-size').classList.add('hidden');
     showMultiLabelModal();
     return;
+  } else if (recent) {
+    const { custom, ...size } = recent;
+    state.labelSize = { ...size };
+    syncCustomSizeInputs(size, custom);
   } else if (value === 'custom') {
     $('#custom-size').classList.remove('hidden');
     // Reset round checkbox to unchecked when switching to custom
@@ -2451,11 +2526,6 @@ function handleLabelSizeChange() {
     }
   }
 
-  // Disable multi-label mode if switching to a single-label preset
-  if (state.multiLabel.enabled) {
-    exitMultiLabelMode();
-  }
-
   state.renderer.setDimensions(state.labelSize.width, state.labelSize.height, state.zoom, state.labelSize.round || false);
   updatePrintSize();
   updateLengthAdjustButtons();
@@ -2464,6 +2534,8 @@ function handleLabelSizeChange() {
   zoomToFitIfNeeded();
 
   render();
+  if (recordSelection !== false && value !== 'custom') rememberCurrentLabelSize(!!recent?.custom);
+  syncMobileLabelSize();
 }
 
 /**
@@ -2502,6 +2574,9 @@ function handleCustomSizeChange() {
   if ($('#mobile-custom-height')) $('#mobile-custom-height').value = h;
   if ($('#mobile-custom-round')) $('#mobile-custom-round').checked = isRound;
   if ($('#mobile-custom-continuous')) $('#mobile-custom-continuous').checked = isContinuous;
+  $('#label-size').value = 'custom';
+  if ($('#mobile-label-size')) $('#mobile-label-size').value = 'custom';
+  rememberCurrentLabelSize(true);
 }
 
 // =============================================================================
@@ -4488,6 +4563,81 @@ async function addImageElement(file) {
   }
 }
 
+async function addLibrarySvg(item, svg) {
+  // Keep the SVG source in the template; do not convert it to a PNG thumbnail.
+  const imageData = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  const image = new Image();
+  image.src = imageData;
+  await image.decode();
+  const dims = state.renderer.getSingleLabelDimensions();
+  const scale = Math.min(80 / Math.max(image.naturalWidth, image.naturalHeight), dims.width * 0.8 / image.naturalWidth, dims.height * 0.8 / image.naturalHeight);
+  const width = image.naturalWidth * scale, height = image.naturalHeight * scale;
+  const element = createImageElement(imageData, {
+    x: (dims.width - width) / 2,
+    y: (dims.height - height) / 2,
+    width, height,
+    naturalWidth: image.naturalWidth, naturalHeight: image.naturalHeight,
+    zone: state.activeZone,
+  });
+  element.svgLibraryId = item.id;
+  element.svgName = item.name;
+  element.svgSource = item.sourceUrl || null;
+  element.svgLicense = item.license || null;
+  element.svgAuthor = item.author || null;
+  saveHistory();
+  state.elements.push(element);
+  autoCloneIfEnabled();
+  selectElement(element.id);
+  setStatus(`${item.name} SVG added`);
+}
+
+function addLibraryPreset(item, values, variable) {
+  const layout = presetTextLayout(item, values, variable);
+  const dims = state.renderer.getSingleLabelDimensions();
+  const scale = Math.min(dims.width * 0.95 / layout.width, dims.height * 0.95 / layout.height, 1);
+  const left = (dims.width - layout.width * scale) / 2;
+  const top = (dims.height - layout.height * scale) / 2;
+  const border = createShapeElement('rectangle', {
+    x: left + 4 * scale, y: top + 4 * scale,
+    width: (layout.width - 8) * scale, height: (layout.height - 8) * scale,
+    fill: 'none', stroke: 'black', strokeWidth: 5 * scale, cornerRadius: 8 * scale,
+    zone: state.activeZone,
+  });
+  const groupId = `preset_${border.id}`;
+  const elements = [border];
+  const artwork = item.presetArtwork || SVG_LIBRARY.find(entry => entry.id === item.icon);
+  if (artwork) {
+    const picture = createImageElement(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(artwork.svg || librarySvg(artwork))}`, {
+      x: left + 35 * scale, y: top + 20 * scale, width: 64 * scale, height: 64 * scale,
+      naturalWidth: 240, naturalHeight: 240, zone: state.activeZone,
+    });
+    picture.svgLibraryId = artwork.id; picture.svgName = artwork.name;
+    picture.svgSource = artwork.sourceUrl || null;
+    picture.svgLicense = artwork.license || null;
+    picture.svgAuthor = artwork.author || null;
+    elements.push(picture);
+  }
+  for (const spec of layout.texts) {
+    elements.push(createTextElement(spec.text, {
+      ...spec, x: left + spec.x * scale, y: top + spec.y * scale,
+      width: spec.width * scale, height: spec.height * scale,
+      fontSize: spec.fontSize * scale, autoScale: true, noWrap: true,
+      zone: state.activeZone,
+    }));
+  }
+  for (const element of elements) element.groupId = groupId;
+  saveHistory();
+  state.elements = elements;
+  state.selectedIds = [];
+  state.templateData = variable ? [{ ...values }] : [];
+  state.selectedRecords = state.templateData.map((_, index) => index);
+  state.renderer.clearCache();
+  autoCloneIfEnabled();
+  detectTemplateFields();
+  selectElement(border.id);
+  setStatus(`Применён пресет «${item.name}»${variable ? ' — данные доступны в Template' : ''}`);
+}
+
 /**
  * Add a new barcode element
  */
@@ -4739,7 +4889,8 @@ async function handleConnect(event) {
 async function handlePrint() {
   const btn = $('#print-btn');
   const originalText = btn.textContent;
-  const { density, copies, feed, printerModel } = state.printSettings;
+  const { density, feed, printerModel } = state.printSettings;
+  const copies = validateCopies(state.printSettings.copies);
 
   try {
     btn.disabled = true;
@@ -4803,7 +4954,7 @@ async function handlePrint() {
       }
     }
 
-    setStatus(copies > 1 ? `Printed ${copies} copies!` : 'Print complete!');
+    setStatus(copies > 1 ? `Данные ${copies} копий отправлены на принтер` : 'Данные отправлены на принтер');
     btn.textContent = 'Print';
 
   } catch (error) {
@@ -5247,7 +5398,7 @@ function getElementLabel(el) {
     case 'text':
       return el.text ? (el.text.substring(0, 20) + (el.text.length > 20 ? '...' : '')) : 'Text';
     case 'image':
-      return 'Image';
+      return el.svgName ? `SVG: ${el.svgName}` : 'Image';
     case 'barcode':
       return el.barcodeData ? `Barcode: ${el.barcodeData.substring(0, 10)}` : 'Barcode';
     case 'qr':
@@ -5364,6 +5515,9 @@ function handleKeyDown(e) {
   if (state.editingTextId) {
     return;
   }
+  const focused = document.activeElement;
+  const editingField = ['INPUT', 'TEXTAREA', 'SELECT'].includes(focused?.tagName)
+    || focused?.isContentEditable;
 
   // Undo: Ctrl/Cmd + Z
   if ((e.ctrlKey || e.metaKey) && e.key === 'z' && !e.shiftKey) {
@@ -5466,18 +5620,20 @@ function handleKeyDown(e) {
   }
 
   // Ctrl/Cmd + C to copy
-  if ((e.ctrlKey || e.metaKey) && e.key === 'c' && hasSelection) {
-    if (document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'TEXTAREA') {
+  if ((e.ctrlKey || e.metaKey) && (e.code === 'KeyC' || e.key.toLowerCase() === 'c') && hasSelection) {
+    if (!editingField) {
       e.preventDefault();
       copyElements();
+      return;
     }
   }
 
-  // Ctrl/Cmd + V to paste — try clipboard image first, fall back to element paste
-  if ((e.ctrlKey || e.metaKey) && e.key === 'v') {
-    if (document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'TEXTAREA') {
+  // Physical key codes also work with the Russian keyboard layout.
+  if ((e.ctrlKey || e.metaKey) && (e.code === 'KeyV' || e.key.toLowerCase() === 'v')) {
+    if (!editingField) {
       e.preventDefault();
       handlePaste();
+      return;
     }
   }
 
@@ -5543,15 +5699,24 @@ function copyElements() {
   const selectedElements = getSelectedElements();
   if (selectedElements.length === 0) return;
 
-  // Deep clone the elements
-  state.clipboard = JSON.parse(JSON.stringify(selectedElements));
-  showToast(`${selectedElements.length} element${selectedElements.length > 1 ? 's' : ''} copied`, 'success');
+  const groups = new Set(selectedElements.map(element => element.groupId).filter(Boolean));
+  const selectedIds = new Set(state.selectedIds);
+  const copied = state.elements.filter(element => selectedIds.has(element.id) || groups.has(element.groupId));
+  state.clipboard = JSON.parse(JSON.stringify(copied));
+  state.clipboardPasteCount = 0;
+  showToast(`${copied.length} element${copied.length > 1 ? 's' : ''} copied`, 'success');
 }
 
 /**
- * Handle paste — try reading image from system clipboard, fall back to element paste
+ * Paste copied elements/groups first; otherwise try a system clipboard image.
  */
 async function handlePaste() {
+  // A copied label/group takes precedence over an old image in the OS clipboard.
+  // This path is synchronous and never requests clipboard access permission.
+  if (state.clipboard.length) {
+    pasteElements();
+    return;
+  }
   if (navigator.clipboard?.read) {
     try {
       const items = await navigator.clipboard.read();
@@ -5582,16 +5747,9 @@ function pasteElements() {
 
   saveHistory();
 
-  // Offset pasted elements by 10px and set to active zone
-  const newElements = state.clipboard.map(el => {
-    const clone = JSON.parse(JSON.stringify(el));
-    clone.id = 'el_' + Date.now().toString(36) + Math.random().toString(36).substr(2, 9);
-    clone.x += 10;
-    clone.y += 10;
-    clone.zone = state.activeZone; // Paste to active zone
-    // Clear group id on paste
-    delete clone.groupId;
-    return clone;
+  const newElements = cloneElementsForPaste(state.clipboard, {
+    offset: 10 * ++state.clipboardPasteCount,
+    zone: state.activeZone,
   });
 
   state.elements.push(...newElements);
@@ -6743,7 +6901,7 @@ function syncMobileLabelSize() {
   mobileLabelSize.value = desktopLabelSize.value;
 
   // Show/hide custom inputs
-  if (desktopLabelSize.value === 'custom') {
+  if (isCustomSizeValue(desktopLabelSize.value)) {
     mobileCustomSize?.classList.remove('hidden');
     // Sync custom values
     const mobileW = $('#mobile-custom-width');
@@ -7255,6 +7413,7 @@ function init() {
         settings.printerModel = 'wide-72';
       }
       state.printSettings = { ...state.printSettings, ...settings };
+      state.printSettings.copies = validateCopies(state.printSettings.copies);
       densitySlider.value = state.printSettings.density;
       densityValue.textContent = state.printSettings.density;
       copiesInput.value = state.printSettings.copies;
@@ -7379,6 +7538,7 @@ function init() {
   });
 
   // Add element buttons
+  mountSvgLibrary(addLibrarySvg, addLibraryPreset);
   $('#add-text').addEventListener('click', addTextElement);
   $('#add-image').addEventListener('click', () => $('#image-file-input').click());
   $('#image-file-input').addEventListener('change', (e) => {
@@ -8159,6 +8319,11 @@ function init() {
 
   // Initialize mobile UI
   initMobileUI();
+  refreshRecentSizeOptions();
+  if (recentLabelSizes.length) {
+    $('#label-size').value = recentSizeValue(recentLabelSizes[0]);
+    handleLabelSizeChange(false);
+  }
 
   // Initialize printer model prompt listeners
   initPrinterModelPrompt();

@@ -33,7 +33,15 @@ python3 -m http.server 8080
 
 **Label Sizes** - Preset sizes for each printer type, round labels, custom dimensions. Auto-switches based on connected printer. Multi-label rolls with clone or individual zone modes.
 
+Size selectors include 110×30 mm and native option groups. The three most recently selected sizes, including custom dimensions and round/continuous flags, appear in **Последние** at the top. They are saved locally, synchronized between desktop and mobile, and the last size is restored on reload.
+
 **Templates & Batch Printing** - Variable fields with `{{FieldName}}` syntax, CSV import, preview grid, and batch printing with progress tracking.
+
+**SVG Library** - The **SVG** button opens a searchable local catalog with 6,898 Tabler icons, 7,447 Material Design icons, 40 original symbols, and 73 SVG coloring pages. Filter by category or source, search common Russian or English terms, and browse results in pages. SVG source and attribution are retained in saved designs. Catalogs load on first use; no external API or account is required.
+
+**Ready-made Labels** - Open **Пресеты** (also available in the SVG library) and choose from 13 kitchen presets and 8 children's layouts. All kitchen presets use the same layout: product icon and name, packing date (`Упаковано`), and weight in grams (`Вес`). Only the default name and icon differ between broth and meat types. Enter the weight and date before applying. A preset replaces the label contents with an editable group while keeping the label dimensions. Undo restores the previous content and template data. Enable **Поля шаблона для серийной печати** to create variable fields and an initial data record.
+
+The preset editor includes an artwork picker: fish, beef, chicken and vegetable stocks; turkey, chicken, rabbit, beef, pork, lamb, duck, venison and generic meat/mince. Changing the icon updates the preview and preserves the entered text. The original preset artwork remains available.
 
 **Instant Expressions** - Dynamic values at print time using `[[expression]]` syntax: `[[date]]`, `[[time]]`, `[[datetime]]`, or custom formats like `[[date|MM/DD/YYYY]]`. Works in text, barcodes, and QR codes.
 
@@ -89,7 +97,8 @@ Built-in definitions are loaded from `printers.json` at startup.
 | `Ctrl/Cmd + D` | Duplicate selected |
 | `Ctrl/Cmd + G` | Group selected |
 | `Ctrl/Cmd + Shift + G` | Ungroup |
-| `Ctrl/Cmd + V` | Paste image from clipboard |
+| `Ctrl/Cmd + C` | Copy selected elements or groups |
+| `Ctrl/Cmd + V` | Paste copied elements/groups, or a clipboard image when no elements have been copied |
 | `Delete / Backspace` | Delete selected |
 | `Arrow keys` | Nudge by 1px |
 | `Shift + Arrow keys` | Nudge by 10px |

@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport"
+        content="width=device-width, initial-scale=1">
+  <title>M04AS BLE Debug</title>
+  <style>
+    body { font: 14px system-ui; padding: 16px; }
+    button { padding: 14px; font-size: 16px; }
+    pre {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      background: #eee;
+      color: #111;
+      padding: 12px;
+      border-radius: 8px;
+    }
+  </style>
+</head>
+<body>
+  <h3>Phomemo M04AS — BLE Debug</h3>
+  <button id="connect">Connect</button>
+  <pre id="log"></pre>
+
+  <script>
+    const output = document.querySelector('#log');
+
+    function log(...args) {
+      const line = args.map(x => String(x)).join(' ');
+      output.textContent += line + '\n';
+      console.log(...args);
+    }
+
+    window.addEventListener('error', e => {
+      log('JS ERROR:', e.message);
+    });
+
+    window.addEventListener('unhandledrejection', e => {
+      log('PROMISE ERROR:', e.reason?.message ?? e.reason);
+    });
+
+    log('HTTPS:', location.protocol);
+    log('Bluetooth:', !!navigator.bluetooth);
+    log('getDevices:', typeof navigator.bluetooth?.getDevices);
+    log('requestDevice:', typeof navigator.bluetooth?.requestDevice);
+
+    document.querySelector('#connect')
+      .addEventListener('click', async () => {
+        let device;
+
+        try {
+          log('1. requestDevice()');
+
+          // ВАЖНО: никаких await перед requestDevice()
+          device = await navigator.bluetooth.requestDevice({
+            acceptAllDevices: true,
+          });
+
+          log('2. Selected:', device.name, device.id);
+        } catch (e) {
+          log('ERROR TYPE:', typeof e);
+            log('ERROR VALUE:', String(e));
+            log('ERROR JSON:', JSON.stringify(e ?? null));
+            log('ERROR NAME:', e?.name ?? '(none)');
+            log('ERROR MESSAGE:', e?.message ?? '(none)');
+          return;
+        }
+
+        try {
+          log('3. gatt.connect()');
+
+          const server = await device.gatt.connect();
+          log('4. GATT connected:', server.connected);
+
+          log('5. getPrimaryService(0xff00)');
+          const service = await server.getPrimaryService(0xff00);
+          log('6. Service OK:', service.uuid);
+
+          log('7. getCharacteristic(0xff02)');
+          const write = await service.getCharacteristic(0xff02);
+          log('8. Write OK:', write.uuid);
+
+          log('9. getCharacteristic(0xff03)');
+          const notify = await service.getCharacteristic(0xff03);
+          log('10. Notify OK:', notify.uuid);
+
+          log('SUCCESS: BLE transport available');
+        } catch (e) {
+          log('GATT ERROR:', e.name, e.message);
+        } finally {
+          if (device?.gatt?.connected) {
+            device.gatt.disconnect();
+          }
+        }
+      });
+  </script>
+</body>
+</html>

@@ -1,0 +1,40 @@
+Third-party SVG artwork shipped with Phomymo
+===========================================
+
+Tabler Icons
+Author: Paweł Kuna and contributors
+Source: https://github.com/tabler/tabler-icons
+Catalog distribution: https://github.com/iconify/icon-sets/blob/master/json/tabler.json
+License: MIT; see tabler-MIT.txt.
+
+Material Design Icons
+Author: Pictogrammers and contributors
+Source: https://github.com/Templarian/MaterialDesign
+Catalog distribution: https://github.com/iconify/icon-sets/blob/master/json/mdi.json
+License: Apache 2.0 and upstream license notice; see mdi-Apache-2.0.txt
+and Apache-2.0.txt. Upstream metadata is retained in the catalog.
+
+Icon SVG paths are retained. The renderer wraps each icon in an SVG root,
+substitutes the chosen black/white color for currentColor, and adds source
+metadata. Hidden/deprecated entries and aliases are not listed separately.
+The preset artwork picker also scales and combines a Tabler soup bowl with
+ingredient symbols from these catalogs. These adaptations retain both
+authors and licenses in SVG metadata and saved design properties.
+
+Coloring Pages
+Maintainer: Pavel Kukov; individual author/source credits are in
+coloring-Acknowledgments.txt, assets/catalogs/coloring.json and the SVG files.
+Source: https://github.com/pavelkukov/coloring-pages
+License: CC BY-SA 4.0; see coloring-CC-BY-SA-4.0.txt.
+73 SVG files are redistributed unchanged. Only the browsing catalog and
+category labels were adapted. License and source metadata remain in each
+exported SVG and/or the saved design's attribution properties.
+The empty canvas and peace_dove_by_picasso.svg were not included.
+
+Original artwork and label layouts
+The 40 built-in symbols and label layouts were created for this project.
+They do not incorporate Avery or Worldlabel template artwork.
+
+Provenance and source hashes: ../catalogs/sources.json.
+Catalogs are local files. The app does not fetch artwork from third-party
+servers at runtime.

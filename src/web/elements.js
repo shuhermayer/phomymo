@@ -155,6 +155,23 @@ export function duplicateElement(elements, id) {
   return [...elements, copy];
 }
 
+/** Copy a selection without linking pasted groups to the original groups. */
+export function cloneElementsForPaste(elements, { offset = 10, zone = 0 } = {}) {
+  const groupIds = new Map();
+  return elements.map(element => {
+    const clone = JSON.parse(JSON.stringify(element));
+    clone.id = generateId();
+    clone.x += offset;
+    clone.y += offset;
+    clone.zone = zone;
+    if (clone.groupId) {
+      if (!groupIds.has(clone.groupId)) groupIds.set(clone.groupId, `grp_${generateId()}`);
+      clone.groupId = groupIds.get(clone.groupId);
+    }
+    return clone;
+  });
+}
+
 /**
  * Bring element to front (end of array = top of z-order)
  */

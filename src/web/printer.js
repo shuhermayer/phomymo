@@ -613,6 +613,78 @@ function rotateRaster90CCW(data, widthBytes, heightLines) {
  * @param {Function} options.onProgress - Progress callback (percent)
  */
 export async function print(transport, rasterData, options = {}) {
+  const started = performance.now();
+  const diagnostic = {
+    version: 1, startedAt: new Date().toISOString(), status: 'preparing',
+    deviceName: options.deviceName || transport.getDeviceName?.() || '',
+    printerModel: options.printerModel || 'auto', transport: options.isBLE ? 'BLE' : 'USB',
+    widthBytes: rasterData?.widthBytes, heightLines: rasterData?.heightLines,
+    rasterBytes: rasterData?.data?.byteLength || 0,
+    writes: 0, bytesSent: 0,
+    printerInfoAtStart: transport.getPrinterInfo?.() || null,
+  };
+  globalThis.phomymoLastPrintDiagnostic = diagnostic;
+  globalThis.phomymoGetPrintDiagnostic = () => ({
+    ...diagnostic,
+    printerInfoNow: transport.getPrinterInfo?.() || null,
+    receive: transport.getReceiveDiagnostics?.() || null,
+  });
+  // Keep the real transport as the receiver of writes so its queue and mode
+  // remain shared with status queries and connection management.
+  const tracked = Object.create(transport);
+  tracked.send = async data => {
+    await transport.send(data);
+    diagnostic.writes++;
+    diagnostic.bytesSent += data.byteLength ?? data.length;
+  };
+  tracked.delay = ms => transport.delay(ms);
+  try {
+    const { widthBytes, heightLines, data } = rasterData || {};
+    if (!Number.isInteger(widthBytes) || widthBytes <= 0
+      || !Number.isInteger(heightLines) || heightLines <= 0
+      || data?.byteLength !== widthBytes * heightLines) {
+      throw new Error('Invalid or empty print raster');
+    }
+    diagnostic.nonzeroRasterBytes = data.reduce((count, value) => count + (value !== 0), 0);
+    diagnostic.protocol = _resolveConfig(diagnostic.deviceName, diagnostic.printerModel).protocol;
+    diagnostic.status = 'sending';
+    const run = async () => {
+      if (options.isBLE && diagnostic.protocol === 'm04' && transport.refreshStatusForPrint) {
+        diagnostic.status = 'checking-printer';
+        diagnostic.preflight = await transport.refreshStatusForPrint();
+        // These status codes come from the shared Phomemo decoder. Their
+        // meaning is not verified for M04AS, so retain them as diagnostics
+        // rather than preventing a job from ever reaching the printer.
+        diagnostic.preflight.interpretation = 'unverified-for-m04';
+        diagnostic.statusWarnings = [];
+        if (diagnostic.preflight.paper === 'out') diagnostic.statusWarnings.push('paper-out');
+        if (diagnostic.preflight.cover === 'open') diagnostic.statusWarnings.push('cover-open');
+        if (diagnostic.statusWarnings.length) {
+          console.warn('[M04 status] Unverified status; sending print job', { ...diagnostic.preflight });
+        }
+      }
+      diagnostic.status = 'sending';
+      return printJob(tracked, rasterData, options);
+    };
+    if (transport.withPrintJob) await transport.withPrintJob(run);
+    else await run();
+    if (!diagnostic.writes) throw new Error('No data was sent to the printer');
+    diagnostic.status = 'commands-sent';
+  } catch (error) {
+    diagnostic.status = 'failed';
+    diagnostic.error = { name: error.name, message: error.message };
+    throw error;
+  } finally {
+    diagnostic.elapsedMs = performance.now() - started;
+    diagnostic.completedAt = new Date().toISOString();
+    diagnostic.printerInfoAtEnd = transport.getPrinterInfo?.() || null;
+    diagnostic.writeMode = transport.getWriteDiagnostics?.() || null;
+    diagnostic.receive = transport.getReceiveDiagnostics?.() || null;
+    console.log('[Print diagnostic]', { ...diagnostic });
+  }
+}
+
+async function printJob(transport, rasterData, options = {}) {
   const { isBLE = false, deviceName = '', printerModel = 'auto', density = 6, feed = 32, continuous = false, onProgress = null } = options;
   const { data, widthBytes, heightLines } = rasterData;
 
@@ -836,6 +908,39 @@ async function printM02(transport, data, widthBytes, heightLines, density, onPro
  */
 async function printM04(transport, data, widthBytes, heightLines, density, feed, onProgress) {
   console.log('Using M04-series protocol (300 DPI)...');
+  const diagnosticStart = performance.now();
+  const writes = [];
+  let blankRows = 0;
+  let leadingBlankRows = 0;
+  let trailingBlankRows = 0;
+  let nonzeroBytes = 0;
+  for (let row = 0; row < heightLines; row++) {
+    let blank = true;
+    for (let x = 0; x < widthBytes; x++) {
+      if (data[row * widthBytes + x] !== 0) {
+        nonzeroBytes++;
+        blank = false;
+      }
+    }
+    if (blank) {
+      blankRows++;
+      trailingBlankRows++;
+      if (leadingBlankRows === row) leadingBlankRows++;
+    } else {
+      trailingBlankRows = 0;
+    }
+  }
+  const diagnostic = {
+    version: 3,
+    startedAt: new Date().toISOString(),
+    widthBytes, heightLines, rasterBytes: data.length,
+    blankRows, leadingBlankRows, trailingBlankRows,
+    zeroBytesPercent: Number(((1 - nonzeroBytes / (data.length || 1)) * 100).toFixed(1)),
+    compression: 'raw', chunkSize: 205, burstSize: 3, requestedBurstDelayMs: 50,
+    transportAtStart: transport.getWriteDiagnostics?.() ?? null,
+    printerInfoAtStart: transport.getPrinterInfo?.() ?? null,
+  };
+  console.log('[M04 diagnostic] Start', { ...diagnostic });
 
   // Map density 1-8 to M04 range 0x00-0x0F (default 0x04)
   const m04Density = Math.round((density / 8) * 15);
@@ -860,37 +965,82 @@ async function printM04(transport, data, widthBytes, heightLines, density, feed,
   // Step 4: Set compression mode to raw (no LZO)
   console.log('Setting compression mode (raw)...');
   await transport.send(M04_CMD.COMPRESSION(0x00));
-  await transport.delay(30);
+  await transport.delay(1);
 
   // Step 5: M04-specific raster header (proper 16-bit LE width/height)
   console.log('Sending raster header...');
   await transport.send(M04_CMD.RASTER_HEADER(widthBytes, heightLines));
 
-  // Step 6: Send data in 256-byte chunks
-  console.log('Sending data (256-byte chunks)...');
-  const chunkSize = 256;
+  // M04AS GATT fallback from the BTSnoop protocol analysis:
+  // https://github.com/vivier/phomemo-tools/issues/27#issuecomment-3850158579
+  // Keep writes sequential; pace groups of three to avoid overrunning the printer.
+  console.log('Sending data (205-byte chunks, 3 chunks per 50ms burst)...');
+  const chunkSize = 205;
+  const burstSize = 3;
+  const transferStart = performance.now();
+  let delayMs = 0;
+  let progressMs = 0;
 
   for (let i = 0; i < data.length; i += chunkSize) {
     const chunk = data.slice(i, Math.min(i + chunkSize, data.length));
-    await transport.send(chunk);
-    await transport.delay(20);
+    const writeStart = performance.now();
+    try {
+      await transport.send(chunk);
+    } catch (error) {
+      console.error('[M04 diagnostic] Raster write failed', {
+        offset: i, chunkBytes: chunk.length,
+        elapsedMs: performance.now() - writeStart,
+        writeWithResponse: transport._useWriteWithResponse,
+      }, error);
+      throw error;
+    }
+    writes.push(performance.now() - writeStart);
+    if (writes.length % burstSize === 0 || i + chunk.length === data.length) {
+      const delayStart = performance.now();
+      await transport.delay(50);
+      delayMs += performance.now() - delayStart;
+    }
 
     if (onProgress) {
+      const progressStart = performance.now();
       const progress = Math.round((i + chunk.length) / data.length * 100);
       onProgress(progress);
+      progressMs += performance.now() - progressStart;
     }
   }
+  const transferMs = performance.now() - transferStart;
+  const sortedWrites = [...writes].sort((a, b) => a - b);
+  const writeMs = writes.reduce((sum, value) => sum + value, 0);
+  Object.assign(diagnostic, {
+    chunks: writes.length,
+    setupMs: transferStart - diagnosticStart,
+    transferMs, writeMs, delayMs, progressMs,
+    averageWriteMs: writeMs / (writes.length || 1),
+    p95WriteMs: sortedWrites[Math.max(0, Math.ceil(writes.length * 0.95) - 1)] || 0,
+    maxWriteMs: sortedWrites[sortedWrites.length - 1] || 0,
+    bytesPerSecond: data.length * 1000 / (transferMs || 1),
+    writeWithResponse: transport._useWriteWithResponse ?? null,
+    transportAtEnd: transport.getWriteDiagnostics?.() ?? null,
+    density: m04Density, heat: m04Heat,
+  });
+  console.log('[M04 diagnostic] Raster sent; physical printing may still be running', { ...diagnostic });
 
   // Step 7: Feed - number of feed commands based on feed setting
-  await transport.delay(300);
+  await transport.delay(1);
   const feedCount = Math.max(1, Math.round(feed / 16));
   console.log(`Sending feed (${feedCount} lines)...`);
   for (let i = 0; i < feedCount; i++) {
     await transport.send(M04_CMD.FEED);
-    await transport.delay(30);
+    await transport.delay(1);
   }
-  await transport.delay(500);
+  await transport.delay(1);
 
+  diagnostic.totalMs = performance.now() - diagnosticStart;
+  diagnostic.completedAt = new Date().toISOString();
+  diagnostic.printerInfoAtEnd = transport.getPrinterInfo?.() ?? null;
+  diagnostic.receive = transport.getReceiveDiagnostics?.() ?? null;
+  globalThis.phomymoLastM04Diagnostic = diagnostic;
+  console.log('[M04 diagnostic] Finished sending commands', { ...diagnostic });
   console.log('Print complete!');
 }
 
@@ -980,7 +1130,7 @@ async function printBLE(transport, data, widthBytes, heightLines, density, feed,
   for (let i = 0; i < data.length; i += chunkSize) {
     const chunk = data.slice(i, Math.min(i + chunkSize, data.length));
     await transport.send(chunk);
-    await transport.delay(20);
+    await transport.delay(1);
 
     if (onProgress) {
       const progress = Math.round((i + chunk.length) / data.length * 100);

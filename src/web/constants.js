@@ -44,7 +44,7 @@ export const ELEMENT = {
 // =============================================================================
 export const LABEL = {
   MIN_WIDTH: 10,
-  MAX_WIDTH: 100,
+  MAX_WIDTH: 110,
   MIN_HEIGHT: 10,
   MAX_HEIGHT: 200,
 };
@@ -137,6 +137,7 @@ export const STORAGE_KEYS = {
   MULTI_LABEL_PRESETS: 'phomymo_multi_label_presets',
   LOCAL_FONTS_ENABLED: 'phomymo_local_fonts_enabled',
   CUSTOM_PRINTERS: 'phomymo_custom_printers',
+  RECENT_LABEL_SIZES: 'phomymo_recent_label_sizes',
 };
 
 // =============================================================================
@@ -155,8 +156,10 @@ export const M_SERIES_LABEL_SIZES = {
   '40x60': { width: 40, height: 60 },
   '50x25': { width: 50, height: 25 },
   '50x30': { width: 50, height: 30 },
+  '50x40': { width: 50, height: 40 },
   '50x80': { width: 50, height: 80 },
   '60x40': { width: 60, height: 40 },
+  '110x30': { width: 110, height: 30 },
 };
 
 // Round/circle labels for M-series printers - diameter in mm

@@ -373,8 +373,10 @@
             <option value="40x60">40x60mm</option>
             <option value="50x25">50x25mm</option>
             <option value="50x30">50x30mm</option>
+            <option value="50x40">50x40mm</option>
             <option value="50x80">50x80mm</option>
             <option value="60x40">60x40mm</option>
+            <option value="110x30">110x30mm</option>
             <option disabled>── Round Labels ──</option>
             <option value="20mm Round">20mm Round</option>
             <option value="30mm Round">30mm Round</option>
@@ -399,7 +401,7 @@
           </div>
           <!-- Custom size inputs (hidden by default) -->
           <div id="custom-size" class="hidden flex items-center gap-1">
-            <input type="number" id="custom-width" class="w-12 sm:w-14 px-1.5 sm:px-2 py-1 sm:py-1.5 text-xs sm:text-sm border border-gray-300 rounded-lg" placeholder="W" min="10" max="100">
+            <input type="number" id="custom-width" class="w-12 sm:w-14 px-1.5 sm:px-2 py-1 sm:py-1.5 text-xs sm:text-sm border border-gray-300 rounded-lg" placeholder="W" min="10" max="110">
             <span id="custom-size-x" class="text-gray-400 text-xs">x</span>
             <input type="number" id="custom-height" class="w-12 sm:w-14 px-1.5 sm:px-2 py-1 sm:py-1.5 text-xs sm:text-sm border border-gray-300 rounded-lg" placeholder="H" min="10" max="200">
             <span class="text-xs text-gray-400">mm</span>
@@ -1707,6 +1709,10 @@
         <div><kbd class="px-2 py-1 bg-gray-100 rounded">Ctrl+Shift+Z</kbd></div>
         <div class="font-medium text-gray-600">Duplicate</div>
         <div><kbd class="px-2 py-1 bg-gray-100 rounded">Ctrl+D</kbd></div>
+        <div class="font-medium text-gray-600">Copy elements / group</div>
+        <div><kbd class="px-2 py-1 bg-gray-100 rounded">Ctrl+C</kbd></div>
+        <div class="font-medium text-gray-600">Paste elements / group</div>
+        <div><kbd class="px-2 py-1 bg-gray-100 rounded">Ctrl+V</kbd></div>
         <div class="font-medium text-gray-600">Copy</div>
         <div><kbd class="px-2 py-1 bg-gray-100 rounded">Ctrl+C</kbd></div>
         <div class="font-medium text-gray-600">Paste</div>
@@ -1866,8 +1872,10 @@
               <option value="40x60">40x60mm</option>
               <option value="50x25">50x25mm</option>
               <option value="50x30">50x30mm</option>
+              <option value="50x40">50x40mm</option>
               <option value="50x80">50x80mm</option>
               <option value="60x40">60x40mm</option>
+              <option value="110x30">110x30mm</option>
               <option disabled>── Round Labels ──</option>
               <option value="20mm Round">20mm Round</option>
               <option value="30mm Round">30mm Round</option>
@@ -1894,7 +1902,7 @@
           <!-- Custom size inputs (hidden by default) -->
           <div id="mobile-custom-size" class="hidden mt-2">
             <div class="flex items-center gap-2">
-              <input type="number" id="mobile-custom-width" class="flex-1 px-3 py-2 border border-gray-200 rounded-lg text-base" placeholder="Width" min="10" max="100">
+              <input type="number" id="mobile-custom-width" class="flex-1 px-3 py-2 border border-gray-200 rounded-lg text-base" placeholder="Width" min="10" max="110">
               <span class="text-gray-400 text-base">x</span>
               <input type="number" id="mobile-custom-height" class="flex-1 px-3 py-2 border border-gray-200 rounded-lg text-base" placeholder="Height" min="10" max="200">
               <span class="text-base text-gray-400">mm</span>
@@ -2143,7 +2151,7 @@
     pdfjsModule.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.0.379/pdf.worker.min.mjs';
     window.pdfjsLib = pdfjsModule;
   </script>
-  <script type="module" src="app.js?v=151"></script>
+  <script type="module" src="app.js?v=164"></script>
   <script>
     // Show body once styles are ready
     requestAnimationFrame(() => {

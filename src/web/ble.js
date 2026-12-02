@@ -37,6 +37,15 @@ export class BLETransport {
     this.onDisconnect = null;
     this.onPrinterInfo = null; // Callback for printer info updates
     this._useWriteWithResponse = false; // Some devices need writeValue instead of writeValueWithoutResponse
+    this._writeModeReason = null;
+    this._lastWriteFallback = null;
+    this._sendQueue = Promise.resolve();
+    this._printJobs = 0;
+    this._gattBusyRetries = 0;
+    this._notificationSubscriptions = [];
+    this._notificationErrors = [];
+    this._receivedNotifications = [];
+    this._notificationSequence = 0;
     this.printerInfo = {
       battery: null,
       paper: null,
@@ -66,116 +75,40 @@ export class BLETransport {
    * @param {Object} options - Connection options
    * @param {boolean} options.showAllDevices - If true, show all Bluetooth devices instead of filtering
    */
-  async connect({ showAllDevices = false } = {}) {
-    if (!BLETransport.isAvailable()) {
-      throw new Error('Bluetooth not supported');
-    }
+  
+async connect() {
+  if (this.isConnected()) return true;
 
-    // Already connected?
-    if (this.isConnected()) {
-      console.log('Already connected');
-      return true;
-    }
+  let stage = 'requestDevice';
 
-    // Try reconnecting to known device (from this session)
-    if (this.device) {
-      try {
-        console.log('Reconnecting to', this.device.name);
-        await this.retryWithBackoff(
-          () => this.connectGATT(),
-          BLE.MAX_RETRIES,
-          BLE.INITIAL_RETRY_DELAY_MS
-        );
-        return true;
-      } catch (e) {
-        console.log('Reconnect failed after retries:', e.message);
-        this.device = null;
-      }
-    }
+  try {
+    // Именно этот вариант сработал в Bluefy
+    this.device = await navigator.bluetooth.requestDevice({
+      acceptAllDevices: true
+    });
 
-    // Skip trying previously paired devices - they're often "ghost" entries
-    // that give "Unsupported device" errors. Go straight to picker where
-    // the user can select the device showing signal strength.
-    if ('getDevices' in navigator.bluetooth) {
-      const devices = await navigator.bluetooth.getDevices();
-      console.log('Skipping paired devices (may be ghosts):', devices.map(d => d.name).join(', ') || 'none');
-    }
+    console.log('[BLE] Selected:', this.device.name);
 
-    // No paired device worked - show picker
-    // May need multiple picker selections due to "Unsupported device" issue on first pairing
-    for (let pickerAttempt = 0; pickerAttempt < 3; pickerAttempt++) {
-      console.log('Showing device picker...');
+    stage = 'connectGATT';
 
-      // Include all potential service UUIDs for different printer models
-      const optionalServices = BLE.ALT_SERVICE_UUIDS || [BLE.SERVICE_UUID];
+    // Используем существующую реализацию Phomymo
+    await this.connectGATT();
 
-      if (showAllDevices) {
-        // User requested to see all devices (Shift+Click on Connect)
-        console.log('Showing ALL Bluetooth devices (filter bypassed)');
-        this.device = await navigator.bluetooth.requestDevice({
-          acceptAllDevices: true,
-          optionalServices,
-        });
-      } else {
-        // Use name prefix filter to show Phomemo printers
-        // This helps filter out ghost devices while still showing the printer
-        try {
-          this.device = await navigator.bluetooth.requestDevice({
-            filters: [
-              { namePrefix: 'M' },      // M110, M220, M260, etc.
-              { namePrefix: 'D' },      // D30, D110, etc.
-              { namePrefix: 'P' },      // P12, P12 Pro, PM-241
-              { namePrefix: 'Q' },      // M110S (advertises as Q199E... pattern)
-              { namePrefix: 'T' },      // T02
-              { namePrefix: 'A' },      // A30
-              { namePrefix: 'Mr.in' },  // Mr.in series
-              { namePrefix: 'Phomemo' },
-            ],
-            optionalServices,
-          });
-        } catch (filterError) {
-          console.log('Name filter failed, trying acceptAllDevices:', filterError.message);
-          this.device = await navigator.bluetooth.requestDevice({
-            acceptAllDevices: true,
-            optionalServices,
-          });
-        }
-      }
+    console.log('[BLE] Connected successfully');
+    return true;
 
-      // Log device name prominently so users can report unrecognized devices
-      console.log('═══════════════════════════════════════════════════');
-      console.log('SELECTED DEVICE NAME:', this.device.name);
-      console.log('If this device is not recognized, please report this name');
-      console.log('═══════════════════════════════════════════════════');
+  } catch (e) {
+    const message = `${stage}: ${String(e)} ${
+      e?.message ?? ''
+    }`;
 
-      // Wait for device to be ready
-      await this.waitForDeviceReady();
+    console.error('[BLE]', message);
+    alert(message);
 
-      try {
-        // Try to connect with retries
-        await this.retryWithBackoff(
-          () => this.connectGATT(),
-          BLE.MAX_RETRIES,
-          BLE.INITIAL_RETRY_DELAY_MS,
-          (attempt, error) => console.log(`Connection attempt ${attempt} failed, retrying...`)
-        );
-        return true; // Success!
-      } catch (error) {
-        // If we get "Unsupported device", the device object from this requestDevice is broken
-        // Clear it and try getting a fresh one from the picker
-        if (error.message && error.message.includes('Unsupported')) {
-          console.log('Device object appears broken, will request fresh device from picker...');
-          this.device = null;
-          // Small delay before showing picker again
-          await this.delay(500);
-          continue; // Try picker again
-        }
-        throw error; // Other errors, propagate up
-      }
-    }
-
-    throw new Error('Failed to connect after multiple attempts');
+    throw e;
   }
+}
+
 
   /**
    * Wait for device to be ready by watching for advertisements
@@ -301,27 +234,43 @@ export class BLETransport {
 
     // Determine if we need to use writeValue instead of writeValueWithoutResponse
     this._useWriteWithResponse = !props.writeWithoutResponse && props.write;
+    this._writeModeReason = this._useWriteWithResponse
+      ? 'characteristic-does-not-support-write-without-response'
+      : 'characteristic-supports-write-without-response';
+    this._lastWriteFallback = null;
     if (this._useWriteWithResponse) {
       console.log('Device requires writeValue (with response)');
     }
 
-    try {
-      this.notifyChar = await this.service.getCharacteristic(BLE.NOTIFY_CHAR_UUID);
-      await this.notifyChar.startNotifications();
-
-      // Set up notification handler (store reference for cleanup)
-      this._notificationHandler = (event) => {
-        this.handleNotification(event);
-      };
-      this.notifyChar.addEventListener('characteristicvaluechanged', this._notificationHandler);
-
-      console.log('Notifications enabled');
-    } catch (e) {
-      console.warn('Notifications not available:', e.message);
-    }
+    await this._subscribeNotifications();
 
     this.connected = true;
     console.log('Connected to', this.device.name);
+  }
+
+  async _subscribeNotifications() {
+    this.notifyChar = null;
+    this._notificationSubscriptions = [];
+    this._notificationErrors = [];
+    this._receivedNotifications = [];
+    // FF01 carries M04AS status; keep FF03 for existing printer protocols.
+    for (const uuid of [BLE.NOTIFY_CHAR_UUID, 0xff01]) {
+      let characteristic, handler;
+      try {
+        characteristic = await this.service.getCharacteristic(uuid);
+        handler = event => this.handleNotification(event);
+        characteristic.addEventListener('characteristicvaluechanged', handler);
+        await characteristic.startNotifications();
+        this._notificationSubscriptions.push({ characteristic, handler });
+        if (!this.notifyChar) {
+          this.notifyChar = characteristic;
+          this._notificationHandler = handler;
+        }
+      } catch (error) {
+        if (handler) characteristic.removeEventListener('characteristicvaluechanged', handler);
+        this._notificationErrors.push({ uuid: `0x${uuid.toString(16)}`, message: error.message });
+      }
+    }
   }
 
   /**
@@ -329,16 +278,15 @@ export class BLETransport {
    */
   async disconnect() {
     // Stop notifications and remove listener before disconnecting
-    if (this.notifyChar) {
+    for (const { characteristic, handler } of this._notificationSubscriptions) {
       try {
-        if (this._notificationHandler) {
-          this.notifyChar.removeEventListener('characteristicvaluechanged', this._notificationHandler);
-        }
-        await this.notifyChar.stopNotifications();
+        characteristic.removeEventListener('characteristicvaluechanged', handler);
+        await characteristic.stopNotifications();
       } catch (e) {
         // Ignore errors during cleanup (device may already be disconnected)
       }
     }
+    this._notificationSubscriptions = [];
     if (this.device && this.device.gatt?.connected) {
       this.device.gatt.disconnect();
     }
@@ -355,6 +303,38 @@ export class BLETransport {
    * Send data to the printer
    */
   async send(data) {
+    // Status queries and print data share the same GATT connection.
+    // A failed operation must not leave the queue rejected for later sends.
+    const operation = this._sendQueue.then(() => this._sendNow(data));
+    this._sendQueue = operation.catch(() => {});
+    return operation;
+  }
+
+  async _retryGattBusy(write) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await write();
+      } catch (error) {
+        const busy = /GATT operation (?:already )?in progress/i.test(error.message || '');
+        if (!busy || attempt >= 5) throw error;
+        this._gattBusyRetries++;
+        await this.delay(10 * (attempt + 1));
+      }
+    }
+  }
+
+  async withPrintJob(callback) {
+    this._printJobs++;
+    try {
+      // Finish any status write already queued before the print started.
+      await this._sendQueue;
+      return await callback();
+    } finally {
+      this._printJobs--;
+    }
+  }
+
+  async _sendNow(data) {
     if (!this.isConnected()) {
       throw new Error('Not connected');
     }
@@ -372,17 +352,68 @@ export class BLETransport {
 
     // Use the appropriate write method based on characteristic properties
     if (this._useWriteWithResponse) {
-      await this.writeChar.writeValue(buffer);
+      await this._retryGattBusy(() => this._writeWithResponse(buffer));
     } else {
       try {
-        await this.writeChar.writeValueWithoutResponse(buffer);
+        await this._retryGattBusy(() => this.writeChar.writeValueWithoutResponse(buffer));
       } catch (e) {
+        // A busy connection is temporary, not evidence that fast writes are unsupported.
+        if (/GATT operation (?:already )?in progress/i.test(e.message || '')) throw e;
         // Fallback to writeValue if writeValueWithoutResponse fails
         console.warn('writeValueWithoutResponse failed, trying writeValue:', e.message);
         this._useWriteWithResponse = true;
-        await this.writeChar.writeValue(buffer);
+        this._writeModeReason = 'write-without-response-failed';
+        this._lastWriteFallback = {
+          name: e.name, message: e.message, bytes: buffer.byteLength,
+          at: new Date().toISOString(),
+        };
+        await this._retryGattBusy(() => this._writeWithResponse(buffer));
       }
     }
+  }
+
+  async _writeWithResponse(buffer) {
+    if (typeof this.writeChar.writeValueWithResponse === 'function') {
+      await this.writeChar.writeValueWithResponse(buffer);
+    } else {
+      await this.writeChar.writeValue(buffer);
+    }
+  }
+
+  getWriteDiagnostics() {
+    const props = this.writeChar?.properties;
+    return {
+      characteristicUuid: this.writeChar?.uuid ?? null,
+      properties: props ? {
+        write: props.write,
+        writeWithoutResponse: props.writeWithoutResponse,
+      } : null,
+      writeWithResponse: this._useWriteWithResponse,
+      reason: this._writeModeReason,
+      fallback: this._lastWriteFallback ? { ...this._lastWriteFallback } : null,
+      gattBusyRetries: this._gattBusyRetries,
+    };
+  }
+
+  getReceiveDiagnostics() {
+    return {
+      channels: this._notificationSubscriptions.map(({ characteristic }) => characteristic.uuid),
+      subscriptionErrors: this._notificationErrors.map(error => ({ ...error })),
+      notifications: this._receivedNotifications.map(item => ({ ...item })),
+    };
+  }
+
+  async refreshStatusForPrint() {
+    const sequence = this._notificationSequence;
+    // Called inside withPrintJob, before the raster header. Background queries
+    // stay suspended, while these commands use the same serialized send queue.
+    for (const query of ['paper', 'cover', 'battery']) {
+      await this.send(new Uint8Array(QUERY_COMMANDS[query]));
+      await this.delay(80);
+    }
+    const fresh = this._receivedNotifications.filter(item => item.sequence > sequence);
+    const latest = field => [...fresh].reverse().find(item => item.field === field)?.value ?? null;
+    return { paper: latest('paper'), cover: latest('cover'), battery: latest('battery') };
   }
 
   /**
@@ -489,7 +520,15 @@ export class BLETransport {
    * Response format: 0x1A, type, data...
    */
   handleNotification(event) {
-    const data = new Uint8Array(event.target.value.buffer);
+    const view = event.target.value;
+    const data = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+    const received = {
+      sequence: ++this._notificationSequence,
+      at: new Date().toISOString(), uuid: event.target.uuid || null,
+      hex: Array.from(data).map(b => b.toString(16).padStart(2, '0')).join(' '),
+    };
+    this._receivedNotifications.push(received);
+    if (this._receivedNotifications.length > 32) this._receivedNotifications.shift();
     console.log('[BLE <<<]', Array.from(data).map(b => b.toString(16).padStart(2, '0')).join(' '));
 
     if (data.length < 2) return;
@@ -600,6 +639,9 @@ export class BLETransport {
         return;
     }
 
+    received.field = field;
+    received.value = value;
+    this.printerInfo[field] = value;
     console.log(`Printer ${field}:`, value);
 
     // Notify callback if set
@@ -636,6 +678,8 @@ export class BLETransport {
    * @param {string} queryType - One of: battery, firmware, serial, paper, cover, version, mac, power, label
    */
   async query(queryType) {
+    // Commands inserted into a raster stream can be interpreted as image bytes.
+    if (this._printJobs > 0) return;
     if (!this.isConnected()) {
       throw new Error('Not connected');
     }
