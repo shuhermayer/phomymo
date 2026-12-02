@@ -7,6 +7,8 @@
  */
 
 import { STORAGE_KEYS } from './constants.js';
+import { logDiagnostic, diagnosticReport, errorDetails, throttlePrintProgress } from './diagnostics.js?v=2';
+import { getM04Transfer } from './m04-transfer.js?v=1';
 
 // =============================================================================
 // PRINTER DEFINITIONS MANAGER
@@ -309,7 +311,8 @@ const M04_CMD = {
   HEAT: (param) => new Uint8Array([0x1f, 0x11, 0x37, param]),
   // 1F 11 0B - Set media type to continuous (disables gap detection)
   INIT: new Uint8Array([0x1f, 0x11, 0x0b]),
-  // 1F 11 35 <mode> - Compression mode (0x00=raw, 0x01=LZO; raw is sufficient)
+  // 1F 11 35 <mode> - Compression selector. Only raw (0x00) is verified here.
+  // A nonzero selector alone does not establish a valid compressed framing format.
   COMPRESSION: (mode) => new Uint8Array([0x1f, 0x11, 0x35, mode]),
   // M04 raster header - same opcodes as standard ESC/POS but with proper 16-bit LE width
   RASTER_HEADER: (widthBytes, heightLines) => new Uint8Array([
@@ -614,8 +617,13 @@ function rotateRaster90CCW(data, widthBytes, heightLines) {
  */
 export async function print(transport, rasterData, options = {}) {
   const started = performance.now();
+  const transferBefore = transport.getTransferDiagnostics?.();
+  const previousM04 = globalThis.phomymoLastM04Diagnostic;
   const diagnostic = {
-    version: 1, startedAt: new Date().toISOString(), status: 'preparing',
+    version: 2, id: `print-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    startedPerfMs: started, startedAt: new Date().toISOString(), status: 'preparing',
+    preparationMs: rasterData?.preparationMs ?? null,
+    artificialRequestedMs: 0, artificialActualMs: 0, delayCalls: 0,
     deviceName: options.deviceName || transport.getDeviceName?.() || '',
     printerModel: options.printerModel || 'auto', transport: options.isBLE ? 'BLE' : 'USB',
     widthBytes: rasterData?.widthBytes, heightLines: rasterData?.heightLines,
@@ -623,6 +631,8 @@ export async function print(transport, rasterData, options = {}) {
     writes: 0, bytesSent: 0,
     printerInfoAtStart: transport.getPrinterInfo?.() || null,
   };
+  options = { ...options, onProgress: throttlePrintProgress(options.onProgress) };
+  logDiagnostic('print.started', { id: diagnostic.id, deviceName: diagnostic.deviceName, rasterBytes: diagnostic.rasterBytes, preparationMs: diagnostic.preparationMs });
   globalThis.phomymoLastPrintDiagnostic = diagnostic;
   globalThis.phomymoGetPrintDiagnostic = () => ({
     ...diagnostic,
@@ -637,7 +647,13 @@ export async function print(transport, rasterData, options = {}) {
     diagnostic.writes++;
     diagnostic.bytesSent += data.byteLength ?? data.length;
   };
-  tracked.delay = ms => transport.delay(ms);
+  tracked.delay = async ms => {
+    const delayStarted = performance.now();
+    diagnostic.artificialRequestedMs += ms;
+    diagnostic.delayCalls++;
+    await transport.delay(ms);
+    diagnostic.artificialActualMs += performance.now() - delayStarted;
+  };
   try {
     const { widthBytes, heightLines, data } = rasterData || {};
     if (!Number.isInteger(widthBytes) || widthBytes <= 0
@@ -645,7 +661,10 @@ export async function print(transport, rasterData, options = {}) {
       || data?.byteLength !== widthBytes * heightLines) {
       throw new Error('Invalid or empty print raster');
     }
-    diagnostic.nonzeroRasterBytes = data.reduce((count, value) => count + (value !== 0), 0);
+    let checksum = 2166136261, nonzero = 0;
+    for (const value of data) { if (value) nonzero++; checksum = Math.imul(checksum ^ value, 16777619) >>> 0; }
+    diagnostic.nonzeroRasterBytes = nonzero;
+    diagnostic.rasterChecksum = checksum.toString(16).padStart(8, '0');
     diagnostic.protocol = _resolveConfig(diagnostic.deviceName, diagnostic.printerModel).protocol;
     diagnostic.status = 'sending';
     const run = async () => {
@@ -672,14 +691,25 @@ export async function print(transport, rasterData, options = {}) {
     diagnostic.status = 'commands-sent';
   } catch (error) {
     diagnostic.status = 'failed';
-    diagnostic.error = { name: error.name, message: error.message };
+    diagnostic.error = errorDetails(error, 'print');
     throw error;
   } finally {
     diagnostic.elapsedMs = performance.now() - started;
+    diagnostic.preparationAndSendMs = diagnostic.elapsedMs + (diagnostic.preparationMs || 0);
+    diagnostic.artificialRequestedMs += diagnostic.preflight?.requestedDelayMs || 0;
+    diagnostic.artificialActualMs += diagnostic.preflight?.actualDelayMs || 0;
+    diagnostic.delayCalls += diagnostic.preflight?.delayCalls || 0;
     diagnostic.completedAt = new Date().toISOString();
     diagnostic.printerInfoAtEnd = transport.getPrinterInfo?.() || null;
     diagnostic.writeMode = transport.getWriteDiagnostics?.() || null;
     diagnostic.receive = transport.getReceiveDiagnostics?.() || null;
+    const after = transport.getTransferDiagnostics?.();
+    if (after && transferBefore) diagnostic.ble = Object.fromEntries(Object.keys(after).map(key => [key, after[key] - transferBefore[key]]));
+    diagnostic.artificialRequestedMs += diagnostic.ble?.retryDelayRequestedMs || 0;
+    diagnostic.artificialActualMs += diagnostic.ble?.retryDelayActualMs || 0;
+    diagnostic.delayCalls += diagnostic.ble?.retryDelayCalls || 0;
+    diagnostic.m04 = diagnostic.protocol === 'm04' && globalThis.phomymoLastM04Diagnostic !== previousM04 ? globalThis.phomymoLastM04Diagnostic : null;
+    diagnosticReport(diagnostic);
     console.log('[Print diagnostic]', { ...diagnostic });
   }
 }
@@ -909,6 +939,7 @@ async function printM02(transport, data, widthBytes, heightLines, density, onPro
 async function printM04(transport, data, widthBytes, heightLines, density, feed, onProgress) {
   console.log('Using M04-series protocol (300 DPI)...');
   const diagnosticStart = performance.now();
+  const transfer = getM04Transfer();
   const writes = [];
   let blankRows = 0;
   let leadingBlankRows = 0;
@@ -931,15 +962,16 @@ async function printM04(transport, data, widthBytes, heightLines, density, feed,
     }
   }
   const diagnostic = {
-    version: 3,
+    version: 4,
     startedAt: new Date().toISOString(),
     widthBytes, heightLines, rasterBytes: data.length,
     blankRows, leadingBlankRows, trailingBlankRows,
     zeroBytesPercent: Number(((1 - nonzeroBytes / (data.length || 1)) * 100).toFixed(1)),
-    compression: 'raw', chunkSize: 205, burstSize: 3, requestedBurstDelayMs: 50,
+    compression: 'raw', profile: transfer.profile, chunkSize: transfer.chunkSize, burstSize: transfer.burstSize, requestedBurstDelayMs: transfer.burstDelayMs,
     transportAtStart: transport.getWriteDiagnostics?.() ?? null,
     printerInfoAtStart: transport.getPrinterInfo?.() ?? null,
   };
+  globalThis.phomymoLastM04Diagnostic = diagnostic;
   console.log('[M04 diagnostic] Start', { ...diagnostic });
 
   // Map density 1-8 to M04 range 0x00-0x0F (default 0x04)
@@ -974,19 +1006,23 @@ async function printM04(transport, data, widthBytes, heightLines, density, feed,
   // M04AS GATT fallback from the BTSnoop protocol analysis:
   // https://github.com/vivier/phomemo-tools/issues/27#issuecomment-3850158579
   // Keep writes sequential; pace groups of three to avoid overrunning the printer.
-  console.log('Sending data (205-byte chunks, 3 chunks per 50ms burst)...');
-  const chunkSize = 205;
-  const burstSize = 3;
+  logDiagnostic('m04.transfer.start', { ...transfer, bytes: data.length, widthBytes, heightLines });
+  const chunkSize = transfer.chunkSize;
+  const burstSize = transfer.burstSize;
   const transferStart = performance.now();
   let delayMs = 0;
   let progressMs = 0;
 
   for (let i = 0; i < data.length; i += chunkSize) {
-    const chunk = data.slice(i, Math.min(i + chunkSize, data.length));
+    const chunk = data.subarray(i, Math.min(i + chunkSize, data.length));
     const writeStart = performance.now();
     try {
       await transport.send(chunk);
     } catch (error) {
+      diagnostic.failedWrite = { offset: i, chunkBytes: chunk.length, elapsedMs: performance.now() - writeStart, error: errorDetails(error, 'm04.raster') };
+      diagnostic.chunks = writes.length;
+      diagnostic.transferMs = performance.now() - transferStart;
+      logDiagnostic('m04.transfer.failed', diagnostic.failedWrite, 'error');
       console.error('[M04 diagnostic] Raster write failed', {
         offset: i, chunkBytes: chunk.length,
         elapsedMs: performance.now() - writeStart,
@@ -997,7 +1033,7 @@ async function printM04(transport, data, widthBytes, heightLines, density, feed,
     writes.push(performance.now() - writeStart);
     if (writes.length % burstSize === 0 || i + chunk.length === data.length) {
       const delayStart = performance.now();
-      await transport.delay(50);
+      await transport.delay(transfer.burstDelayMs);
       delayMs += performance.now() - delayStart;
     }
 
@@ -1012,6 +1048,7 @@ async function printM04(transport, data, widthBytes, heightLines, density, feed,
   const sortedWrites = [...writes].sort((a, b) => a - b);
   const writeMs = writes.reduce((sum, value) => sum + value, 0);
   Object.assign(diagnostic, {
+    requestedRasterDelayMs: Math.ceil(writes.length / burstSize) * transfer.burstDelayMs,
     chunks: writes.length,
     setupMs: transferStart - diagnosticStart,
     transferMs, writeMs, delayMs, progressMs,
@@ -1040,6 +1077,7 @@ async function printM04(transport, data, widthBytes, heightLines, density, feed,
   diagnostic.printerInfoAtEnd = transport.getPrinterInfo?.() ?? null;
   diagnostic.receive = transport.getReceiveDiagnostics?.() ?? null;
   globalThis.phomymoLastM04Diagnostic = diagnostic;
+  logDiagnostic('m04.transfer.end', { ...diagnostic });
   console.log('[M04 diagnostic] Finished sending commands', { ...diagnostic });
   console.log('Print complete!');
 }

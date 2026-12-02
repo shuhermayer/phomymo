@@ -6,6 +6,7 @@
   "scripts": {
     "test": "npx playwright test",
     "test:catalogs": "node --test tests/svg-catalogs.cjs",
+    "test:bluetooth": "node --test tests/bluetooth-debug.cjs tests/printer-transport.cjs",
     "test:headed": "npx playwright test --headed",
     "manual:screenshots": "npx playwright test"
   },

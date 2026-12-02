@@ -224,9 +224,19 @@
 
     .mobile-toolbar-row {
       display: flex;
-      justify-content: space-around;
+      justify-content: flex-start;
       align-items: center;
+      flex-wrap: nowrap;
+      gap: 4px;
+      overflow-x: auto;
+      overscroll-behavior-x: contain;
+      -webkit-overflow-scrolling: touch;
       padding: 8px 4px;
+    }
+
+    .mobile-toolbar-row > * {
+      flex-shrink: 0;
+      margin-inline: auto;
     }
 
     .mobile-tool-btn {
@@ -2070,6 +2080,18 @@
         </svg>
         <span>Back</span>
       </button>
+      <button id="mobile-group-btn" class="mobile-tool-btn hidden" title="Сгруппировать">
+        <svg fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path stroke-width="2" d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/>
+        </svg>
+        <span>Группа</span>
+      </button>
+      <button id="mobile-ungroup-btn" class="mobile-tool-btn hidden" title="Разгруппировать">
+        <svg fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path stroke-width="2" d="M2 2h7v7H2zM15 2h7v7h-7zM2 15h7v7H2zM15 15h7v7h-7z"/>
+        </svg>
+        <span>Разгрупп.</span>
+      </button>
       <button id="mobile-delete-btn" class="mobile-tool-btn danger">
         <svg fill="none" stroke="currentColor" viewBox="0 0 24 24">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/>
@@ -2151,7 +2173,7 @@
     pdfjsModule.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.0.379/pdf.worker.min.mjs';
     window.pdfjsLib = pdfjsModule;
   </script>
-  <script type="module" src="app.js?v=164"></script>
+  <script type="module" src="app.js?v=174"></script>
   <script>
     // Show body once styles are ready
     requestAnimationFrame(() => {

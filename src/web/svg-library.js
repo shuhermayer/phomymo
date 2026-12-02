@@ -1,5 +1,5 @@
 import { loadSvgCatalogs, catalogSvg, svgForItem } from './svg-catalogs.js?v=1';
-import { LABEL_PRESETS, presetPreview } from './label-presets.js?v=5';
+import { LABEL_PRESETS, presetPreview } from './label-presets.js?v=6';
 import { PRESET_ICON_OPTIONS, presetIconArtwork } from './preset-icons.js?v=1';
 
 /** Built-in, original SVG artwork, supplemented by local third-party catalogs. */

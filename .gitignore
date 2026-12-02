@@ -3,6 +3,7 @@
 *.md
 !README.md
 !docs/manual.md
+!docs/m04as-bluetooth-testing.md
 node_modules/
 
 # Playwright

@@ -23,7 +23,9 @@ python3 -m http.server 8080
 # Open http://localhost:8080 in Chrome
 ```
 
-**Requires:** Chrome, Edge, or another Chromium-based browser. Web Bluetooth is not available in Firefox or Safari. Android Chrome is supported with full touch UI; iOS is not supported. PM-241 printers require USB (WebUSB).
+**Requires:** Chrome, Edge, or another Chromium-based browser. Web Bluetooth is not available in Firefox or Safari. Android Chrome is supported with full touch UI. On iOS, M04AS Bluetooth printing has been tested with Bluefy over HTTPS. PM-241 printers require USB (WebUSB).
+
+**M04AS diagnostics:** Open **BT log**, or **Диагностика Bluetooth и печати** in the mobile menu, to export connection and print timings directly on the phone. See the [Bluetooth test guide](docs/m04as-bluetooth-testing.md) for controlled speed experiments and restoring the working settings. Local checks: `npm run test:bluetooth`.
 
 ## Features
 

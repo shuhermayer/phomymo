@@ -9,6 +9,22 @@
  */
 
 import { BLE } from './constants.js';
+import { logDiagnostic, diagnosticNow, bluetoothError, errorDetails, verboseDiagnostics, getConnectionMode } from './diagnostics.js?v=2';
+
+export function bluetoothRequestOptions(browser = globalThis.navigator, mode = getConnectionMode(), showAllDevices = false) {
+  const ios = /Bluefy|iPhone|iPad|iPod/i.test(browser?.userAgent || '')
+    || (browser?.platform === 'MacIntel' && browser?.maxTouchPoints > 1);
+  if (showAllDevices && (mode === 'bluefy' || (mode === 'auto' && ios))) return { acceptAllDevices: true };
+  const seen = new Set();
+  const optionalServices = (BLE.ALT_SERVICE_UUIDS || [BLE.SERVICE_UUID]).filter(uuid => {
+    const key = typeof uuid === 'number' ? `0000${uuid.toString(16).padStart(4, '0')}-0000-1000-8000-00805f9b34fb` : uuid.toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key); return true;
+  });
+  return showAllDevices
+    ? { acceptAllDevices: true, optionalServices }
+    : { filters: [{ namePrefix: 'M04AS' }], optionalServices };
+}
 
 // Printer query commands (format: [0x1F, 0x11, X])
 const QUERY_COMMANDS = {
@@ -46,6 +62,13 @@ export class BLETransport {
     this._notificationErrors = [];
     this._receivedNotifications = [];
     this._notificationSequence = 0;
+    this._connectionGeneration = 0;
+    this._knownM04Devices = new Map();
+    this._connecting = null;
+    this._connectionTimeoutMs = 4000;
+    this._connectionStartedAt = null;
+    this._pickerOnNextConnect = false;
+    this._transferStats = { writes: 0, bytes: 0, writeMs: 0, queueMs: 0, errors: 0, retryDelayRequestedMs: 0, retryDelayActualMs: 0, retryDelayCalls: 0 };
     this.printerInfo = {
       battery: null,
       paper: null,
@@ -75,40 +98,137 @@ export class BLETransport {
    * @param {Object} options - Connection options
    * @param {boolean} options.showAllDevices - If true, show all Bluetooth devices instead of filtering
    */
-  
-async connect() {
-  if (this.isConnected()) return true;
-
-  let stage = 'requestDevice';
-
-  try {
-    // Именно этот вариант сработал в Bluefy
-    this.device = await navigator.bluetooth.requestDevice({
-      acceptAllDevices: true
-    });
-
-    console.log('[BLE] Selected:', this.device.name);
-
-    stage = 'connectGATT';
-
-    // Используем существующую реализацию Phomymo
-    await this.connectGATT();
-
-    console.log('[BLE] Connected successfully');
-    return true;
-
-  } catch (e) {
-    const message = `${stage}: ${String(e)} ${
-      e?.message ?? ''
-    }`;
-
-    console.error('[BLE]', message);
-    alert(message);
-
-    throw e;
+  connect({ showAllDevices = false, background = false } = {}) {
+    if (this._connecting) return this._connecting;
+    const operation = this._connect({ showAllDevices, background });
+    this._connecting = operation;
+    operation.finally(() => { if (this._connecting === operation) this._connecting = null; }).catch(() => {});
+    return operation;
   }
-}
 
+  getConnectionDiagnostics() {
+    return {
+      stage: this._connectionStage || null,
+      elapsedMs: this._connecting && this._connectionStartedAt !== null ? Math.round(diagnosticNow() - this._connectionStartedAt) : 0,
+      timeoutMs: this._connectionTimeoutMs,
+      deviceName: this.device?.name || null,
+    };
+  }
+
+  /** Bound native operations individually so a late result cannot resume discovery. */
+  _connectionStep(stage, operation, onTimeout) {
+    this._connectionStage = stage;
+    const started = diagnosticNow(), generation = this._connectionGeneration;
+    logDiagnostic('ble.auto.step-start', { stage, timeoutMs: this._connectionTimeoutMs });
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        const error = Object.assign(new Error(`Bluetooth ${stage}: тайм-аут ${this._connectionTimeoutMs} мс`), { name: 'TimeoutError' });
+        logDiagnostic('ble.auto.step-timeout', { stage, elapsedMs: diagnosticNow() - started }, 'warning');
+        try { onTimeout?.(); } catch { /* Native cancellation is best effort. */ }
+        reject(error);
+      }, this._connectionTimeoutMs);
+      const finish = (error, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (!error && generation !== this._connectionGeneration) error = Object.assign(new Error('Bluetooth connection changed during discovery'), { name: 'AbortError' });
+        logDiagnostic('ble.auto.step-end', { stage, elapsedMs: diagnosticNow() - started, error: error ? errorDetails(error, stage) : null });
+        if (error) reject(error); else resolve(value);
+      };
+      try { Promise.resolve(operation()).then(value => finish(null, value), error => finish(bluetoothError(error, stage))); }
+      catch (error) { finish(bluetoothError(error, stage)); }
+    });
+  }
+
+  async refreshKnownM04Devices() {
+    if (typeof navigator.bluetooth?.getDevices !== 'function') {
+      logDiagnostic('ble.auto.discovery-unavailable', {
+        reason: 'Браузер не предоставляет getDevices(). После перезагрузки нужен ручной Connect.',
+        cachedM04: [...this._knownM04Devices.values()].map(device => device.name),
+      }, 'warning');
+      return;
+    }
+    try {
+      logDiagnostic('ble.auto.discovery-start', { method: 'navigator.bluetooth.getDevices' });
+      const devices = await this._connectionStep('getDevices', () => navigator.bluetooth.getDevices());
+      const allDevices = devices.map((device, index) => ({
+        index, name: device.name ?? null, id: device.id ?? null,
+        connected: device.gatt?.connected ?? null,
+        m04as: /M04AS/i.test(device.name || ''),
+      }));
+      // Print an eager text snapshot: some mobile consoles don't expand objects.
+      console.log(`[BLE auto] ${new Date().toISOString()} ALL getDevices (${devices.length}): ${JSON.stringify(allDevices)}`);
+      this._knownM04Devices.clear();
+      for (const device of devices) this._rememberM04(device);
+      logDiagnostic('ble.auto.devices', {
+        totalDevices: devices.length, permittedDevices: allDevices,
+        count: this._knownM04Devices.size,
+      });
+    } catch (error) {
+      logDiagnostic('ble.auto.discovery-failed', errorDetails(error, 'getDevices'), 'warning');
+    }
+  }
+
+  _rememberM04(device) {
+    if (/M04AS/i.test(device?.name || '')) this._knownM04Devices.set(device.id || device.name, device);
+  }
+
+  async _connect({ showAllDevices, background }) {
+    if (this.isConnected()) return true;
+    const started = diagnosticNow();
+    this._connectionStartedAt = started;
+    const requestOptions = bluetoothRequestOptions(globalThis.navigator, getConnectionMode(), showAllDevices);
+    let autoAttempted = false;
+    this._connectionStage = 'requestDevice';
+    try {
+      if (background) await this.refreshKnownM04Devices();
+      const known = !showAllDevices && (background || !this._pickerOnNextConnect) && [...this._knownM04Devices.values()][0];
+      if (known) {
+        autoAttempted = true;
+        this.device = known;
+        this._connectionGeneration++;
+        logDiagnostic('ble.auto.connecting', { name: known.name, background });
+        try {
+          await this.connectGATT();
+          logDiagnostic('ble.auto.connected', { name: known.name, elapsedMs: diagnosticNow() - started });
+          return true;
+        } catch (error) {
+          logDiagnostic('ble.auto.failed', errorDetails(error, this._connectionStage), 'warning');
+          await this.disconnect();
+          if (background) return false;
+        }
+      }
+      if (background) {
+        logDiagnostic('ble.auto.no-device', { reason: 'Среди разрешённых устройств M04AS не найден. Окно выбора в фоне не открывается.' });
+        return false;
+      }
+      this._connectionStage = 'requestDevice';
+      this._pickerOnNextConnect = false;
+      // FIRST asynchronous operation: keep Bluefy's user activation intact.
+      // When no cached device exists, do not await discovery before this call.
+      // Shift+Connect retains Bluefy's original unfiltered picker options.
+      const request = navigator.bluetooth.requestDevice(requestOptions);
+      logDiagnostic('ble.connect.request', { options: requestOptions, mode: getConnectionMode() });
+      this.device = await request;
+      this._rememberM04(this.device);
+      this._connectionGeneration++;
+      logDiagnostic('ble.connect.selected', { name: this.device.name || '', elapsedMs: diagnosticNow() - started });
+      await this.connectGATT();
+      logDiagnostic('ble.connect.ready', { name: this.device.name || '', elapsedMs: diagnosticNow() - started, write: this.getWriteDiagnostics(), receive: this.getReceiveDiagnostics().channels });
+      return true;
+    } catch (value) {
+      const error = bluetoothError(value, this._connectionStage);
+      if (this._connectionStage === 'requestDevice' && (autoAttempted || /NotAllowedError|SecurityError/.test(error.name))) {
+        this._pickerOnNextConnect = true;
+        error.message += ' — Нажмите Connect ещё раз, чтобы открыть выбор устройства.';
+      }
+      logDiagnostic('ble.connect.failed', { ...error.bluetooth, elapsedMs: diagnosticNow() - started }, 'error');
+      throw error;
+    }
+  }
 
   /**
    * Wait for device to be ready by watching for advertisements
@@ -168,16 +288,18 @@ async connect() {
   async connectGATT() {
     // Setup disconnect handler (only once per device)
     if (!this.device._hasDisconnectHandler) {
+      const device = this.device;
       this.device.addEventListener('gattserverdisconnected', () => {
+        if (this.device !== device) return;
+        this._connectionGeneration++;
+        logDiagnostic('ble.disconnected', { name: device.name || '', stats: this.getTransferDiagnostics() }, 'warning');
         console.log('Disconnected');
         this.connected = false;
         this.server = null;
         this.service = null;
         this.writeChar = null;
-        // Remove notification listener to prevent memory leaks
-        if (this.notifyChar && this._notificationHandler) {
-          this.notifyChar.removeEventListener('characteristicvaluechanged', this._notificationHandler);
-        }
+        for (const { characteristic, handler } of this._notificationSubscriptions) characteristic.removeEventListener('characteristicvaluechanged', handler);
+        this._notificationSubscriptions = [];
         this.notifyChar = null;
         this._notificationHandler = null;
         if (this.onDisconnect) this.onDisconnect();
@@ -193,7 +315,10 @@ async connect() {
     this.notifyChar = null;
 
     console.log('Connecting GATT...');
-    this.server = await this.device.gatt.connect();
+    this._connectionStage = 'gatt.connect';
+    const connectingDevice = this.device;
+    this.server = await this._connectionStep('gatt.connect', () => connectingDevice.gatt.connect(), () => connectingDevice.gatt.disconnect());
+    logDiagnostic('ble.gatt.connected');
 
     // Small delay after GATT connect before service discovery
     // This helps with timing issues on some devices
@@ -206,25 +331,31 @@ async connect() {
 
     for (const serviceUuid of servicesToTry) {
       try {
+        this._connectionStage = 'gatt.getPrimaryService';
         console.log(`Trying service UUID: ${typeof serviceUuid === 'number' ? '0x' + serviceUuid.toString(16) : serviceUuid}`);
-        this.service = await this.server.getPrimaryService(serviceUuid);
+        this.service = await this._connectionStep('gatt.getPrimaryService', () => this.server.getPrimaryService(serviceUuid));
+        logDiagnostic('ble.service.ready', { uuid: this.service.uuid || serviceUuid });
         console.log('Service found!');
         break;
       } catch (e) {
+        if (e.name === 'TimeoutError' || e.name === 'AbortError') throw e;
         lastError = e;
+        logDiagnostic('ble.service.failed', { uuid: serviceUuid, error: errorDetails(e, this._connectionStage) }, 'warning');
         console.log(`Service ${typeof serviceUuid === 'number' ? '0x' + serviceUuid.toString(16) : serviceUuid} not found`);
       }
     }
 
     if (!this.service) {
-      throw new Error(`No compatible Bluetooth service found. Last error: ${lastError?.message}`);
+      throw new Error(`No compatible Bluetooth service found. Last error: ${errorDetails(lastError).message}`);
     }
 
     console.log('Getting characteristics...');
-    this.writeChar = await this.service.getCharacteristic(BLE.WRITE_CHAR_UUID);
+    this._connectionStage = 'gatt.getWriteCharacteristic';
+    this.writeChar = await this._connectionStep('gatt.getWriteCharacteristic', () => this.service.getCharacteristic(BLE.WRITE_CHAR_UUID));
 
     // Log characteristic properties for debugging
     const props = this.writeChar.properties;
+    logDiagnostic('ble.write.characteristic', { uuid: this.writeChar.uuid, write: props.write, writeWithoutResponse: props.writeWithoutResponse });
     console.log('Write characteristic properties:', {
       write: props.write,
       writeWithoutResponse: props.writeWithoutResponse,
@@ -242,6 +373,7 @@ async connect() {
       console.log('Device requires writeValue (with response)');
     }
 
+    this._connectionStage = 'gatt.notifications';
     await this._subscribeNotifications();
 
     this.connected = true;
@@ -257,10 +389,11 @@ async connect() {
     for (const uuid of [BLE.NOTIFY_CHAR_UUID, 0xff01]) {
       let characteristic, handler;
       try {
-        characteristic = await this.service.getCharacteristic(uuid);
+        characteristic = await this._connectionStep(`gatt.getNotifyCharacteristic:${uuid.toString(16)}`, () => this.service.getCharacteristic(uuid));
         handler = event => this.handleNotification(event);
         characteristic.addEventListener('characteristicvaluechanged', handler);
-        await characteristic.startNotifications();
+        await this._connectionStep(`gatt.startNotifications:${uuid.toString(16)}`, () => characteristic.startNotifications());
+        logDiagnostic('ble.notify.subscribed', { uuid: characteristic.uuid || uuid });
         this._notificationSubscriptions.push({ characteristic, handler });
         if (!this.notifyChar) {
           this.notifyChar = characteristic;
@@ -268,7 +401,10 @@ async connect() {
         }
       } catch (error) {
         if (handler) characteristic.removeEventListener('characteristicvaluechanged', handler);
-        this._notificationErrors.push({ uuid: `0x${uuid.toString(16)}`, message: error.message });
+        if (error.name === 'AbortError') throw error;
+        const detail = errorDetails(error, 'gatt.notifications');
+        this._notificationErrors.push({ uuid: `0x${uuid.toString(16)}`, ...detail });
+        logDiagnostic('ble.notify.unavailable', { uuid, error: detail }, 'warning');
       }
     }
   }
@@ -277,11 +413,14 @@ async connect() {
    * Disconnect from device
    */
   async disconnect() {
+    logDiagnostic('ble.disconnect.request', { name: this.device?.name || '', stats: this.getTransferDiagnostics() });
+    this._connectionGeneration++;
+    this.connected = false;
     // Stop notifications and remove listener before disconnecting
     for (const { characteristic, handler } of this._notificationSubscriptions) {
       try {
         characteristic.removeEventListener('characteristicvaluechanged', handler);
-        await characteristic.stopNotifications();
+        await this._connectionStep('gatt.stopNotifications', () => characteristic.stopNotifications());
       } catch (e) {
         // Ignore errors during cleanup (device may already be disconnected)
       }
@@ -305,7 +444,12 @@ async connect() {
   async send(data) {
     // Status queries and print data share the same GATT connection.
     // A failed operation must not leave the queue rejected for later sends.
-    const operation = this._sendQueue.then(() => this._sendNow(data));
+    const generation = this._connectionGeneration;
+    const queuedAt = diagnosticNow();
+    const operation = this._sendQueue.then(() => {
+      if (generation !== this._connectionGeneration) throw new Error('Bluetooth connection changed before queued write');
+      return this._sendNow(data, queuedAt);
+    });
     this._sendQueue = operation.catch(() => {});
     return operation;
   }
@@ -315,10 +459,15 @@ async connect() {
       try {
         return await write();
       } catch (error) {
-        const busy = /GATT operation (?:already )?in progress/i.test(error.message || '');
+        const busy = /GATT operation (?:already )?in progress/i.test(errorDetails(error).message);
         if (!busy || attempt >= 5) throw error;
         this._gattBusyRetries++;
+        logDiagnostic('ble.write.busy', { retry: attempt + 1, delayMs: 10 * (attempt + 1) }, 'warning');
+        const delayStarted = diagnosticNow();
+        this._transferStats.retryDelayRequestedMs += 10 * (attempt + 1);
+        this._transferStats.retryDelayCalls++;
         await this.delay(10 * (attempt + 1));
+        this._transferStats.retryDelayActualMs += diagnosticNow() - delayStarted;
       }
     }
   }
@@ -334,7 +483,8 @@ async connect() {
     }
   }
 
-  async _sendNow(data) {
+  async _sendNow(data, queuedAt = diagnosticNow()) {
+    const started = diagnosticNow();
     if (!this.isConnected()) {
       throw new Error('Not connected');
     }
@@ -350,27 +500,47 @@ async connect() {
       buffer = new Uint8Array(data).buffer;
     }
 
-    // Use the appropriate write method based on characteristic properties
-    if (this._useWriteWithResponse) {
-      await this._retryGattBusy(() => this._writeWithResponse(buffer));
-    } else {
-      try {
-        await this._retryGattBusy(() => this.writeChar.writeValueWithoutResponse(buffer));
-      } catch (e) {
-        // A busy connection is temporary, not evidence that fast writes are unsupported.
-        if (/GATT operation (?:already )?in progress/i.test(e.message || '')) throw e;
-        // Fallback to writeValue if writeValueWithoutResponse fails
-        console.warn('writeValueWithoutResponse failed, trying writeValue:', e.message);
-        this._useWriteWithResponse = true;
-        this._writeModeReason = 'write-without-response-failed';
-        this._lastWriteFallback = {
-          name: e.name, message: e.message, bytes: buffer.byteLength,
-          at: new Date().toISOString(),
-        };
+    try {
+      // Use the appropriate write method based on characteristic properties
+      if (this._useWriteWithResponse) {
         await this._retryGattBusy(() => this._writeWithResponse(buffer));
+      } else {
+        try {
+          await this._retryGattBusy(() => this.writeChar.writeValueWithoutResponse(buffer));
+        } catch (e) {
+          const detail = errorDetails(e, 'gatt.writeWithoutResponse');
+          // A busy connection is temporary, not evidence that fast writes are unsupported.
+          if (/GATT operation (?:already )?in progress/i.test(detail.message)) throw e;
+          // Unknown/connection errors do not establish that the write was rejected.
+          // Avoid resending possibly accepted bytes through a different ATT method.
+          if (!this.isConnected() || (detail.name !== 'NotSupportedError' && !/not supported|unsupported/i.test(detail.message))) throw e;
+          // Fallback to writeValue if writeValueWithoutResponse fails
+          console.warn('writeValueWithoutResponse failed, trying writeValue:', detail.message);
+          this._useWriteWithResponse = true;
+          this._writeModeReason = 'write-without-response-failed';
+          this._lastWriteFallback = {
+            ...detail, bytes: buffer.byteLength,
+            at: new Date().toISOString(),
+          };
+          logDiagnostic('ble.write.fallback', this._lastWriteFallback, 'warning');
+          await this._retryGattBusy(() => this._writeWithResponse(buffer));
+        }
       }
+      const writeMs = diagnosticNow() - started;
+      this._transferStats.writes++;
+      this._transferStats.bytes += buffer.byteLength;
+      this._transferStats.writeMs += writeMs;
+      this._transferStats.queueMs += started - queuedAt;
+      if (verboseDiagnostics()) logDiagnostic('ble.write', { bytes: buffer.byteLength, writeMs, queueMs: started - queuedAt, withResponse: this._useWriteWithResponse });
+    } catch (value) {
+      this._transferStats.errors++;
+      const error = bluetoothError(value, 'gatt.write');
+      logDiagnostic('ble.write.failed', { ...error.bluetooth, bytes: buffer.byteLength }, 'error');
+      throw error;
     }
   }
+
+  getTransferDiagnostics() { return { ...this._transferStats, gattBusyRetries: this._gattBusyRetries }; }
 
   async _writeWithResponse(buffer) {
     if (typeof this.writeChar.writeValueWithResponse === 'function') {
@@ -405,15 +575,18 @@ async connect() {
 
   async refreshStatusForPrint() {
     const sequence = this._notificationSequence;
+    let actualDelayMs = 0;
     // Called inside withPrintJob, before the raster header. Background queries
     // stay suspended, while these commands use the same serialized send queue.
     for (const query of ['paper', 'cover', 'battery']) {
       await this.send(new Uint8Array(QUERY_COMMANDS[query]));
+      const delayStarted = diagnosticNow();
       await this.delay(80);
+      actualDelayMs += diagnosticNow() - delayStarted;
     }
     const fresh = this._receivedNotifications.filter(item => item.sequence > sequence);
     const latest = field => [...fresh].reverse().find(item => item.field === field)?.value ?? null;
-    return { paper: latest('paper'), cover: latest('cover'), battery: latest('battery') };
+    return { paper: latest('paper'), cover: latest('cover'), battery: latest('battery'), requestedDelayMs: 240, actualDelayMs, delayCalls: 3 };
   }
 
   /**
@@ -528,6 +701,7 @@ async connect() {
       hex: Array.from(data).map(b => b.toString(16).padStart(2, '0')).join(' '),
     };
     this._receivedNotifications.push(received);
+    logDiagnostic('ble.notification', { uuid: received.uuid, hex: received.hex });
     if (this._receivedNotifications.length > 32) this._receivedNotifications.shift();
     console.log('[BLE <<<]', Array.from(data).map(b => b.toString(16).padStart(2, '0')).join(' '));
 

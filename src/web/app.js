@@ -4,13 +4,15 @@
  * v116
  */
 
+import { mountDiagnosticsPanel } from './diagnostics-panel.js?v=3';
+import { logDiagnostic, errorDetails } from './diagnostics.js?v=2';
 import { CanvasRenderer } from './canvas.js?v=116';
-import { mountSvgLibrary, SVG_LIBRARY, librarySvg } from './svg-library.js?v=7';
-import { presetTextLayout } from './label-presets.js?v=5';
+import { mountSvgLibrary, SVG_LIBRARY, librarySvg } from './svg-library.js?v=8';
+import { presetTextLayout } from './label-presets.js?v=6';
 import { loadRecentLabelSizes, rememberLabelSize, recentSizeValue, groupLabelSizeOptions } from './recent-label-sizes.js?v=1';
-import { BLETransport } from './ble.js?v=106';
+import { BLETransport } from './ble.js?v=112';
 import { USBTransport } from './usb.js?v=101';
-import { print, printDensityTest, isDSeriesPrinter, isP12Printer, isA30Printer, isTapePrinter, isPM241Printer, isTSPLPrinter, isRotatedPrinter, getPrinterWidthBytes, getPrinterDpi, getPrinterAlignment, getPrinterDescription, isDeviceRecognized, getMatchedPattern, loadPrinterDefinitions, getAllPrinterDefinitions, getPrinterDefinition, getCustomPrinterDefinitions, saveCustomPrinterDefinition, deleteCustomPrinterDefinition, isBuiltinPrinter, resetBuiltinPrinter, getAvailableProtocols, getAvailableLabelPresets, getDetectedDefinition } from './printer.js?v=131';
+import { print, printDensityTest, isDSeriesPrinter, isP12Printer, isA30Printer, isTapePrinter, isPM241Printer, isTSPLPrinter, isRotatedPrinter, getPrinterWidthBytes, getPrinterDpi, getPrinterAlignment, getPrinterDescription, isDeviceRecognized, getMatchedPattern, loadPrinterDefinitions, getAllPrinterDefinitions, getPrinterDefinition, getCustomPrinterDefinitions, saveCustomPrinterDefinition, deleteCustomPrinterDefinition, isBuiltinPrinter, resetBuiltinPrinter, getAvailableProtocols, getAvailableLabelPresets, getDetectedDefinition } from './printer.js?v=133';
 import {
   createTextElement,
   createImageElement,
@@ -19,7 +21,6 @@ import {
   createShapeElement,
   updateElement,
   deleteElement,
-  duplicateElement,
   cloneElementsForPaste,
   bringToFront,
   sendToBack,
@@ -172,7 +173,7 @@ const state = {
     density: 6,       // 1-8 (darkness)
     copies: 1,        // Number of copies
     feed: 32,         // Feed after print in dots (8 dots = 1mm)
-    printerModel: 'auto',  // 'auto', 'narrow-48', 'mini-54', 'wide-72', 'mid-76', 'wide-81', 'd-series'
+    printerModel: 'm04s-110',
   },
   // Template state
   templateFields: [],     // Detected field names from elements
@@ -1971,6 +1972,7 @@ async function handleBatchPrint() {
         break;
       }
 
+      const preparationStarted = performance.now();
       let substitutedElements;
 
       if (isMultiLabel && !cloneMode) {
@@ -2015,6 +2017,8 @@ async function handleBatchPrint() {
       const rasterData = isRotatedPrinter(deviceName, printerModel)
         ? state.renderer.getRasterDataRaw(mergedElements, ditherMode)
         : state.renderer.getRasterData(mergedElements, printerWidth, printerDpi, ditherMode, printerAlignment);
+      rasterData.preparationMs = performance.now() - preparationStarted;
+      logDiagnostic('print.prepared', { preparationMs: rasterData.preparationMs, bytes: rasterData.data.byteLength, widthBytes: rasterData.widthBytes, heightLines: rasterData.heightLines });
 
       // Print
       await print(state.transport, rasterData, {
@@ -2087,6 +2091,7 @@ async function handlePrintSinglePreview() {
     }
 
     // Substitute fields and evaluate expressions
+    const preparationStarted = performance.now();
     const substitutedElements = substituteFields(state.elements, record);
     const mergedElements = evaluateExpressions(substitutedElements);
 
@@ -2103,6 +2108,8 @@ async function handlePrintSinglePreview() {
     const rasterData = isRotatedPrinter(deviceName, printerModel)
       ? state.renderer.getRasterDataRaw(mergedElements, ditherMode)
       : state.renderer.getRasterData(mergedElements, printerWidth, printerDpi, ditherMode, printerAlignment);
+    rasterData.preparationMs = performance.now() - preparationStarted;
+    logDiagnostic('print.prepared', { preparationMs: rasterData.preparationMs, bytes: rasterData.data.byteLength, widthBytes: rasterData.widthBytes, heightLines: rasterData.heightLines });
 
     // Print
     await print(state.transport, rasterData, {
@@ -2344,6 +2351,7 @@ function updateToolbarState() {
   if (ungroupBtn) {
     ungroupBtn.disabled = !canUngroup;
   }
+  updateMobileUI();
 }
 
 /**
@@ -2482,8 +2490,6 @@ function updatePropertiesPanel() {
       break;
   }
 
-  // Update mobile UI when selection changes
-  updateMobileUI();
 }
 
 /**
@@ -4597,14 +4603,13 @@ function addLibraryPreset(item, values, variable) {
   const scale = Math.min(dims.width * 0.95 / layout.width, dims.height * 0.95 / layout.height, 1);
   const left = (dims.width - layout.width * scale) / 2;
   const top = (dims.height - layout.height * scale) / 2;
-  const border = createShapeElement('rectangle', {
+  const elements = [];
+  if (layout.frame) elements.push(createShapeElement('rectangle', {
     x: left + 4 * scale, y: top + 4 * scale,
     width: (layout.width - 8) * scale, height: (layout.height - 8) * scale,
     fill: 'none', stroke: 'black', strokeWidth: 5 * scale, cornerRadius: 8 * scale,
     zone: state.activeZone,
-  });
-  const groupId = `preset_${border.id}`;
-  const elements = [border];
+  }));
   const artwork = item.presetArtwork || SVG_LIBRARY.find(entry => entry.id === item.icon);
   if (artwork) {
     const picture = createImageElement(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(artwork.svg || librarySvg(artwork))}`, {
@@ -4625,6 +4630,7 @@ function addLibraryPreset(item, values, variable) {
       zone: state.activeZone,
     }));
   }
+  const groupId = `preset_${elements[0].id}`;
   for (const element of elements) element.groupId = groupId;
   saveHistory();
   state.elements = elements;
@@ -4634,7 +4640,7 @@ function addLibraryPreset(item, values, variable) {
   state.renderer.clearCache();
   autoCloneIfEnabled();
   detectTemplateFields();
-  selectElement(border.id);
+  selectElement(elements[0].id);
   setStatus(`Применён пресет «${item.name}»${variable ? ' — данные доступны в Template' : ''}`);
 }
 
@@ -4771,7 +4777,9 @@ function initPrinterModelPrompt() {
  * Handle connect button click
  * @param {MouseEvent} event - Click event (shift+click shows all devices)
  */
-async function handleConnect(event) {
+let connectingPrinter = false;
+async function handleConnect(event, { background = false } = {}) {
+  if (connectingPrinter) return;
   // Check if printing is supported in this browser
   if (!state.canPrint) {
     alert('Printing is not available in this browser.\n\nPlease use Chrome, Edge, or Opera on desktop for Bluetooth printing.');
@@ -4787,10 +4795,13 @@ async function handleConnect(event) {
   const btn = $('#connect-btn');
   const originalText = btn.textContent;
 
+  connectingPrinter = true;
   try {
     btn.disabled = true;
-    btn.textContent = 'Connecting...';
-    setStatus(showAllDevices ? 'Select your printer (showing all devices)' : 'Select printer with signal indicator (📶)');
+    if (!background) {
+      btn.textContent = 'Connecting...';
+      setStatus(showAllDevices ? 'Select your printer (showing all devices)' : 'Connecting to M04AS…');
+    }
 
     const isBLE = state.connectionType === 'ble';
 
@@ -4806,7 +4817,10 @@ async function handleConnect(event) {
       state.transport = USBTransport.getShared();
     }
 
-    await state.transport.connect({ showAllDevices });
+    const transport = state.transport;
+    transport.onDisconnect = () => { if (state.transport === transport) updateConnectionStatus(false); };
+    const connected = await transport.connect({ showAllDevices, background });
+    if (background && !connected) return;
 
     if (!state.transport.isConnected()) {
       throw new Error('Connection failed');
@@ -4822,7 +4836,7 @@ async function handleConnect(event) {
 
     // Determine effective model: auto-detect for recognized devices, else saved mapping > print settings
     let effectiveModel = printerModel;
-    if (recognized) {
+    if (recognized && printerModel === 'auto') {
       // Device is recognized - use auto-detection (ignore saved model which may be outdated)
       effectiveModel = 'auto';
       state.printSettings.printerModel = 'auto';
@@ -4874,11 +4888,17 @@ async function handleConnect(event) {
     }
 
   } catch (error) {
+    if (background) {
+      logDiagnostic('ble.auto.app-failed', errorDetails(error, 'handleConnect'), 'warning');
+      return;
+    }
     logError(error, 'handleConnect');
     setStatus(error.message || 'Connection failed');
     btn.textContent = originalText;
     updateConnectionStatus(false);
   } finally {
+    connectingPrinter = false;
+    btn.textContent = originalText;
     btn.disabled = false;
   }
 }
@@ -4887,6 +4907,8 @@ async function handleConnect(event) {
  * Handle print button click
  */
 async function handlePrint() {
+  const requestStarted = performance.now();
+  let requestError = null;
   const btn = $('#print-btn');
   const originalText = btn.textContent;
   const { density, feed, printerModel } = state.printSettings;
@@ -4907,6 +4929,7 @@ async function handlePrint() {
     btn.textContent = 'Printing...';
 
     // Substitute template fields if template data is loaded
+    const preparationStarted = performance.now();
     const elements = state.templateData.length > 0
       ? substituteFields(state.elements, state.templateData[0])
       : state.elements;
@@ -4929,6 +4952,8 @@ async function handlePrint() {
     const rasterData = isRotatedPrinter(deviceName, printerModel)
       ? state.renderer.getRasterDataRaw(elementsToRender, ditherMode)
       : state.renderer.getRasterData(elementsToRender, printerWidth, printerDpi, ditherMode, printerAlignment);
+    rasterData.preparationMs = performance.now() - preparationStarted;
+    logDiagnostic('print.prepared', { preparationMs: rasterData.preparationMs, bytes: rasterData.data.byteLength, widthBytes: rasterData.widthBytes, heightLines: rasterData.heightLines });
 
     // Print multiple copies if requested
     for (let copy = 1; copy <= copies; copy++) {
@@ -4958,10 +4983,12 @@ async function handlePrint() {
     btn.textContent = 'Print';
 
   } catch (error) {
+    requestError = errorDetails(error, 'handlePrint');
     logError(error, 'handlePrint');
     setStatus(error.message || 'Print failed');
     btn.textContent = originalText;
   } finally {
+    logDiagnostic('print.request.end', { elapsedMs: performance.now() - requestStarted, copies, error: requestError });
     btn.disabled = false;
   }
 }
@@ -5591,20 +5618,9 @@ function handleKeyDown(e) {
   }
 
   // Ctrl/Cmd + D to duplicate
-  if ((e.ctrlKey || e.metaKey) && e.key === 'd' && hasSelection) {
+  if ((e.ctrlKey || e.metaKey) && (e.code === 'KeyD' || e.key.toLowerCase() === 'd') && hasSelection && !editingField) {
     e.preventDefault();
-    saveHistory();
-    // Duplicate all selected elements
-    const newIds = [];
-    selectedElements.forEach(el => {
-      state.elements = duplicateElement(state.elements, el.id);
-      newIds.push(state.elements[state.elements.length - 1].id);
-    });
-    autoCloneIfEnabled();
-    state.selectedIds = newIds;
-    updateToolbarState();
-    render();
-    setStatus(selectedElements.length > 1 ? `${selectedElements.length} elements duplicated` : 'Element duplicated');
+    duplicateSelection();
   }
 
   // Ctrl/Cmd + G to group
@@ -5695,13 +5711,31 @@ function handleUngroup() {
 /**
  * Copy selected elements to clipboard
  */
-function copyElements() {
+function getSelectionWithGroups() {
   const selectedElements = getSelectedElements();
-  if (selectedElements.length === 0) return;
-
   const groups = new Set(selectedElements.map(element => element.groupId).filter(Boolean));
   const selectedIds = new Set(state.selectedIds);
-  const copied = state.elements.filter(element => selectedIds.has(element.id) || groups.has(element.groupId));
+  return state.elements.filter(element => selectedIds.has(element.id) || groups.has(element.groupId));
+}
+
+/** Desktop Duplicate, mobile Copy and Ctrl/Cmd+D use the same group-aware path. */
+function duplicateSelection() {
+  const selected = getSelectionWithGroups();
+  if (!selected.length) return;
+  saveHistory();
+  const copies = cloneElementsForPaste(selected, { offset: 20, zone: state.activeZone });
+  state.elements.push(...copies);
+  autoCloneIfEnabled();
+  state.selectedIds = copies.map(element => element.id);
+  updateToolbarState();
+  updatePropertiesPanel();
+  render();
+  setStatus(copies.length > 1 ? `${copies.length} elements duplicated` : 'Element duplicated');
+}
+
+function copyElements() {
+  const copied = getSelectionWithGroups();
+  if (!copied.length) return;
   state.clipboard = JSON.parse(JSON.stringify(copied));
   state.clipboardPasteCount = 0;
   showToast(`${copied.length} element${copied.length > 1 ? 's' : ''} copied`, 'success');
@@ -6138,16 +6172,9 @@ function initMobileUI() {
   $('#mobile-props-close')?.addEventListener('click', closeMobileProps);
 
   // Selection actions
-  $('#mobile-duplicate-btn')?.addEventListener('click', () => {
-    const selected = getSelected();
-    if (selected) {
-      saveHistory();
-      state.elements = duplicateElement(state.elements, selected.id);
-      autoCloneIfEnabled();
-      selectElement(state.elements[state.elements.length - 1].id);
-      setStatus('Element duplicated');
-    }
-  });
+  $('#mobile-duplicate-btn')?.addEventListener('click', duplicateSelection);
+  $('#mobile-group-btn')?.addEventListener('click', handleGroup);
+  $('#mobile-ungroup-btn')?.addEventListener('click', handleUngroup);
 
   $('#mobile-delete-btn')?.addEventListener('click', () => {
     if (state.selectedIds.length > 0) {
@@ -6874,6 +6901,12 @@ function updateMobileUI() {
   if (selectionRow) {
     selectionRow.classList.toggle('hidden', state.selectedIds.length === 0);
   }
+  const selected = getSelectedElements();
+  const hasGroups = selected.some(element => element.groupId);
+  $('#mobile-group-btn')?.classList.toggle('hidden', selected.length < 2 || hasGroups);
+  $('#mobile-ungroup-btn')?.classList.toggle('hidden', !hasGroups);
+  const editButton = $('#mobile-edit-btn');
+  if (editButton) editButton.disabled = selected.length !== 1;
 
   // Sync undo/redo button states
   const undoBtn = $('#mobile-undo-btn');
@@ -7227,14 +7260,7 @@ function init() {
   loadPrinterDefinitions().then(() => {
     populatePrinterModelDropdown();
     initPrinterDefsManager();
-    // Restore saved printer model selection
-    const savedPrintSettings = safeStorageGet('phomymo_print_settings');
-    if (savedPrintSettings) {
-      const settings = safeJsonParse(savedPrintSettings, null);
-      if (settings && settings.printerModel) {
-        $('#printer-model').value = settings.printerModel;
-      }
-    }
+    $('#printer-model').value = state.printSettings.printerModel;
   });
 
   // Create canvas renderer
@@ -7412,6 +7438,8 @@ function init() {
       } else if (settings.printerModel === 'wide') {
         settings.printerModel = 'wide-72';
       }
+      // Upgrade the previous automatic default, retaining explicit model choices.
+      if (!settings.printerModel || settings.printerModel === 'auto') settings.printerModel = 'm04s-110';
       state.printSettings = { ...state.printSettings, ...settings };
       state.printSettings.copies = validateCopies(state.printSettings.copies);
       densitySlider.value = state.printSettings.density;
@@ -7466,12 +7494,12 @@ function init() {
   });
 
   $('#print-settings-reset').addEventListener('click', () => {
-    state.printSettings = { density: 6, copies: 1, feed: 32, printerModel: 'auto' };
+    state.printSettings = { density: 6, copies: 1, feed: 32, printerModel: 'm04s-110' };
     densitySlider.value = 6;
     densityValue.textContent = '6';
     copiesInput.value = 1;
     feedSelect.value = 32;
-    printerModelSelect.value = 'auto';
+    printerModelSelect.value = 'm04s-110';
   });
 
   $('#print-settings-save').addEventListener('click', () => {
@@ -7573,16 +7601,7 @@ function init() {
   });
 
   // Element actions
-  $('#duplicate-btn').addEventListener('click', () => {
-    const selected = getSelected();
-    if (selected) {
-      saveHistory();
-      state.elements = duplicateElement(state.elements, selected.id);
-      autoCloneIfEnabled();
-      selectElement(state.elements[state.elements.length - 1].id);
-      setStatus('Element duplicated');
-    }
-  });
+  $('#duplicate-btn').addEventListener('click', duplicateSelection);
 
   $('#delete-btn').addEventListener('click', () => {
     const selected = getSelected();
@@ -8319,6 +8338,23 @@ function init() {
 
   // Initialize mobile UI
   initMobileUI();
+  mountDiagnosticsPanel();
+  const autoConnectM04 = () => {
+    const reason = !state.canPrint ? 'printing-unavailable'
+      : state.connectionType !== 'ble' ? 'usb-selected'
+      : connectingPrinter ? 'connection-in-progress'
+      : state.transport?.isConnected() ? 'printer-already-connected' : null;
+    logDiagnostic('ble.auto.tick', {
+      intervalMs: 5000, visibility: document.visibilityState,
+      action: reason ? 'skip' : 'search', reason,
+      connection: connectingPrinter ? state.transport?.getConnectionDiagnostics?.() : null,
+    });
+    if (reason) return;
+    handleConnect(null, { background: true });
+  };
+  const autoConnectTimer = setInterval(autoConnectM04, 5000);
+  document.addEventListener('visibilitychange', autoConnectM04);
+  autoConnectM04();
   refreshRecentSizeOptions();
   if (recentLabelSizes.length) {
     $('#label-size').value = recentSizeValue(recentLabelSizes[0]);
@@ -8330,6 +8366,8 @@ function init() {
 
   // Cleanup on page unload
   window.addEventListener('beforeunload', () => {
+    clearInterval(autoConnectTimer);
+    document.removeEventListener('visibilitychange', autoConnectM04);
     // Destroy renderer to clean up caches
     if (state.renderer) {
       state.renderer.destroy();

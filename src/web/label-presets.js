@@ -30,7 +30,7 @@ export function presetTextLayout(item, values, variable = false) {
   const rows = item.fields.slice(1);
   const rowHeight = Math.min(42, 150 / Math.max(1, rows.length));
   return {
-    width, height,
+    width, height, frame: item.category !== 'Кухня',
     texts: [
       { text: value(heading), x: 120, y: 30, width: 280, height: 62, fontSize: 38, fontWeight: 'bold' },
       ...rows.map((f, index) => ({
@@ -48,5 +48,6 @@ export function presetPreview(item, iconSvg = null) {
   const picture = iconSvg
     ? iconSvg.replace('<svg ', '<svg x="35" y="20" ').replace(/\bwidth="[^"]*"/, 'width="64"').replace(/\bheight="[^"]*"/, 'height="64"')
     : '<path d="m50 24 9 18 21 3-15 15 4 21-19-10-19 10 4-21-15-15 21-3Z" fill="none" stroke="black" stroke-width="3"/>';
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="240" viewBox="0 0 400 240"><rect x="4" y="4" width="392" height="232" rx="8" fill="white" stroke="black" stroke-width="5"/>${picture}${layout.texts.map(t => `<text x="${t.x}" y="${t.y + t.height * .65}" font-family="Arial,sans-serif" font-size="${Math.min(t.fontSize, t.width / (t.text.length * .62))}" font-weight="${t.fontWeight || 'normal'}" fill="black">${xmlEscape(t.text)}</text>`).join('')}</svg>`;
+  const frame = layout.frame ? '<rect x="4" y="4" width="392" height="232" rx="8" fill="white" stroke="black" stroke-width="5"/>' : '';
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="240" viewBox="0 0 400 240">${frame}${picture}${layout.texts.map(t => `<text x="${t.x}" y="${t.y + t.height * .65}" font-family="Arial,sans-serif" font-size="${Math.min(t.fontSize, t.width / (t.text.length * .62))}" font-weight="${t.fontWeight || 'normal'}" fill="black">${xmlEscape(t.text)}</text>`).join('')}</svg>`;
 }

@@ -2,16 +2,13 @@ const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { loadWebModule } = require('./helpers/load-web-module.cjs');
 
 const webRoot = path.resolve(__dirname, '../src/web');
 const globals = { fetch: global.fetch, localStorage: global.localStorage, log: console.log };
 let printer, BLETransport;
 before(async () => {
-  const constants = `data:text/javascript;base64,${Buffer.from(await fs.readFile(path.join(webRoot, 'constants.js'), 'utf8')).toString('base64')}`;
-  const load = async name => {
-    const source = (await fs.readFile(path.join(webRoot, name), 'utf8')).replace("'./constants.js'", `'${constants}'`);
-    return import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
-  };
+  const load = loadWebModule;
   global.fetch = async () => ({ json: async () => JSON.parse(await fs.readFile(path.join(webRoot, 'printers.json'), 'utf8')) });
   global.localStorage = { getItem: () => null };
   console.log = () => {};
@@ -76,6 +73,9 @@ test('queued BLE writes retry GATT busy without switching to confirmed writes', 
   assert.equal(maximum, 1);
   assert.equal(calls, 3);
   assert.equal(transport._useWriteWithResponse, false);
+  assert.equal(transport.getTransferDiagnostics().retryDelayRequestedMs, 10);
+  assert.equal(transport.getTransferDiagnostics().retryDelayCalls, 1);
+  assert.equal(transport.getTransferDiagnostics().bytes, 410);
 });
 
 test('both status channels are subscribed and cleaned up on disconnect', async () => {
